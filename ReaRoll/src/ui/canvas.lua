@@ -7,6 +7,7 @@ local Take=require 'src.take'
 local Shortcuts=require 'src.shortcuts'
 local Mouse=require 'src.mouse'
 local Wheel=require 'src.wheel'
+local stamp_preview=require('src.settings').stamp_preview
 local ControllerLanes=require 'src.controller_lanes'
 local Sources=require 'src.ui.editable_sources'
 local function edit_channel(s)if s.edit_all_channels==false then return s.channel or 0 end end
@@ -16,15 +17,6 @@ local function positive(value,fallback)
 end
 
 local function crisp_x(value) return math.floor(value)+.5 end
-
-local function displayed_measure(qn,fallback)
-  if reaper.format_timestr_pos then
-    local value=reaper.format_timestr_pos(reaper.TimeMap2_QNToTime(0,qn),'',2)
-    local measure=value and value:match('^%s*([+-]?%d+)')
-    if measure then return measure end
-  end
-  return tostring((fallback or 0)+1)
-end
 
 local function median3(values)
   local count=#values
@@ -334,10 +326,18 @@ reselect=function(app,wanted)
   end
 end
 
-local function chord_pitches(app,root,q)
-  if not q and app.harmony_regions and app.harmony_regions.enabled then q=reaper.TimeMap2_timeToQN(0,reaper.GetCursorPosition())end
-  if q then return require('src.harmony_regions').chord(app,q,root)end
-  return app.music.chord_pitches(app.settings,root)
+local function stamp_voice(note,channel,q)
+  local delay=0
+  if note.qn>q then delay=reaper.TimeMap2_QNToTime(0,note.qn)-reaper.TimeMap2_QNToTime(0,q) end
+  return {pitch=note.pitch,channel=channel or 0,velocity=note.vel,delay=delay}
+end
+
+local function stamp_bounds(app)
+  if app.multi_edit_mode then
+    local take=app.multi_creation_take or app.take
+    return Take.item_start_qn(take),Take.item_end_qn(take)
+  end
+  return app.item_start_qn,app.item_end_qn
 end
 
 local function cursor_qn(app,v,mx)
@@ -375,7 +375,28 @@ local function source_timeline_bounds(app)
   return first,last
 end
 
-local function draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch)
+local function playback_key_pitches(app,source_notes,play_ppq,item_ppq0,item_ppq1)
+  local play_time=app.follow_playback_time
+  local pitches={}
+  app.audition:highlight_pitches(pitches)
+  if not app.settings.playback_key_highlight or not play_time then return pitches end
+  if source_notes then
+    local play_qn=reaper.TimeMap2_timeToQN(0,play_time)
+    for _,note in ipairs(source_notes) do
+      if not note.muted and play_qn>=note.s and play_qn<note.e
+        and play_qn>=note.source.start_qn and play_qn<note.source.end_qn then
+        pitches[note.pitch]=true
+      end
+    end
+  elseif play_ppq>=item_ppq0 and play_ppq<item_ppq1 then
+    for _,note in ipairs(app.cache:visible(play_ppq,play_ppq,0,127,app.gesture~=nil)) do
+      if not note.muted and play_ppq>=note.s and play_ppq<note.e then pitches[note.pitch]=true end
+    end
+  end
+  return pitches
+end
+
+local function draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch,playback_keys)
   local I,c,T,s=app.ImGui,app.ctx,app.theme,app.settings; local rows=v:rows()
   I.DrawList_AddRectFilled(d,x0,y0,x0+key_w+v.w,y0+ruler_h+grid_h,T.bg)
   I.DrawList_AddRectFilledMultiColor(d,v.x,y0,v.x+v.w,y0+ruler_h,T.ruler_top,T.ruler_top,T.ruler,T.ruler)
@@ -415,7 +436,7 @@ local function draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch)
   if item_x1>=v.x and item_x1<=v.x+v.w then I.DrawList_AddLine(d,item_x1,y0,item_x1,v.y+v.h,edge,2.4) end
   if item_x2>=v.x and item_x2<=v.x+v.w then I.DrawList_AddLine(d,item_x2,y0,item_x2,v.y+v.h,edge,2.4) end
 
-  require('src.ui.piano_keys').draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch)
+  require('src.ui.piano_keys').draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch,playback_keys)
   -- Keep the visual grid useful at every zoom level without changing the
   -- user's actual snap resolution. Dense divisions progressively coalesce.
   Grid.update(app,v.px_per_qn)
@@ -440,7 +461,7 @@ local function draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch)
       -- Dotted/coarse grids can cross a bar boundary inside a cell. Keep the
       -- bar marker in the ruler instead of splitting that cell in the roll.
       I.DrawList_AddLine(d,x,y0,x,Grid.on_line(bar_qn,visual_grid) and v.y+v.h or v.y,T.bar,1.6)
-      I.DrawList_AddText(d,x+7,y0+3,T.ruler_text,displayed_measure(bar_qn,measure))
+      I.DrawList_AddText(d,x+7,y0+3,T.ruler_text,Grid.measure_label(bar_qn,measure))
     end
     if visual_grid*v.px_per_qn>=8 then
       for q=(math.floor(bar_qn/visual_grid)+1)*visual_grid,bar_end-.000001,visual_grid do
@@ -516,9 +537,9 @@ local function note_row_background(app,pitch)
   if s.scale_enabled and app.music.contains(s.scale_root,s.scale_name,pitch) then color=(pitch-s.scale_root)%12==0 and T.root_row or T.scale_row end
   return color
 end
-local function note_display_color(color,background,ghost)
+local function note_display_color(color,background)
   local light=color_luminance(background)>=145
-  return contrast_color(color,background,ghost and (light and 44 or 36) or (light and 58 or 48))
+  return contrast_color(color,background,light and 58 or 48)
 end
 local function live_overlap_shape(app,n)
   if app.edit and app.edit.active and app.edit.active.stream and app.edit.active.stream.overlap_config then return n end
@@ -567,7 +588,7 @@ local function draw_notes(app,d,v,notes,hover,play_ppq)
     if x1 and marquee_hits(app.gesture,x1,y1,x2,y2) then sel=true end
     if x1 then
     local row_background=note_row_background(app,n.pitch); local owner_color=n.source and U.track_color(Take.track(n.source.take),T.note)or track_col; local channel_col=require('src.note_colors').base(s,T,n,owner_color)
-    local active=(not n.source or not n.source.readonly)and(s.edit_all_channels~=false or (n.chan or 0)==(s.channel or 0)); local velocity_col=note_display_color(U.color_scale(channel_col,.72+.28*(n.vel/127)),row_background,false); local col=n.muted and T.muted or (hover==n and U.color_scale(velocity_col,1.18) or velocity_col)
+    local active=(not n.source or not n.source.readonly)and(s.edit_all_channels~=false or (n.chan or 0)==(s.channel or 0)); local velocity_col=note_display_color(U.color_scale(channel_col,.72+.28*(n.vel/127)),row_background); local col=n.muted and T.muted or (hover==n and U.color_scale(velocity_col,1.18) or velocity_col)
     local playback_intensity,playback_progress,sustain_breathe=0,nil,0
     if play_ppq and not n.muted then
       local release=math.max(1,v.ppq_per_qn*.055)
@@ -632,50 +653,103 @@ local function draw_notes(app,d,v,notes,hover,play_ppq)
   end
 end
 
-local function draw_ghost_notes(app,d,v,mx,my)
-  if app.multi_edit_mode or not app.settings.ghost_enabled then return nil end
+local function draw_ghost_notes(app,d,v)
+  if app.multi_edit_mode or not app.settings.ghost_enabled then return end
   local I,T,s=app.ImGui,app.theme,app.settings
-  local hit,best_area=nil,math.huge
   for _,n in ipairs(app.ghost:get(app.take,s.ghost_mode,app.gesture~=nil,app.source_visibility,app.source_revision)) do
     if n.e_qn>=s.start_qn and n.s_qn<=s.start_qn+s.visible_qn and v:is_pitch_visible(n.pitch) then
-      local x1,x2=v:x_from_qn(n.s_qn),v:x_from_qn(n.e_qn); local y1=v:y_from_pitch(n.pitch); local y2=y1+s.row_height
-      local background=note_row_background(app,n.pitch); local color=note_display_color(n.color or T.note,background,true)
-      I.DrawList_AddRectFilled(d,x1+2,y1+2,x2-2,y2-3,(color&0xFFFFFF00)|0x42,2)
-      I.DrawList_AddRect(d,x1+2,y1+2,x2-2,y2-3,(color&0xFFFFFF00)|0xA0,2,I.DrawFlags_None,1)
-      if U.contains(mx,my,x1+1,y1+1,x2-1,y2-2) then local area=(x2-x1)*(y2-y1); if area<best_area then hit,best_area=n,area end end
+      local x1,x2=v:x_from_qn(n.s_qn),v:x_from_qn(n.e_qn)
+      local y1=v:y_from_pitch(n.pitch)
+      local inset=math.min(2,(x2-x1)*.25)
+      local background=note_row_background(app,n.pitch)
+      local color=contrast_color(n.color or T.note,background,96)
+      I.DrawList_AddRectFilled(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0x58),2)
+      I.DrawList_AddRect(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0xEA),2,I.DrawFlags_None,1.25)
     end
   end
-  return hit
+end
+
+local function stamp_cursor_name(music,pitches,root)
+  local kind=music.chord_type(pitches,root)
+  if kind then
+    local root_class,bass_class=root%12,pitches[1]%12
+    local label=music.roots[root_class+1]..music.chord_suffix(kind)
+    if bass_class~=root_class then label=label..'/'..music.roots[bass_class+1] end
+    return label
+  end
+  local names,seen={},{}
+  for _,pitch in ipairs(pitches) do
+    local pc=pitch%12
+    if not seen[pc] then
+      names[#names+1]=music.roots[pc+1]
+      seen[pc]=true
+    end
+  end
+  return table.concat(names,' ')
+end
+
+local function draw_stamp_cursor_name(app,d,v,mx,my,name,details)
+  local I,c,T=app.ImGui,app.ctx,app.theme
+  local pad_x,pad_y,gap=6,3,12
+  local text=name..(details or '')
+  local tw,th=I.CalcTextSize(c,text)
+  if details and tw+pad_x*2+4>v.w then
+    text=name
+    tw,th=I.CalcTextSize(c,text)
+  end
+  local width,height=tw+pad_x*2,th+pad_y*2
+  local left,top,right,bottom=v.x+2,v.y+2,v.x+v.w-2,v.y+v.h-2
+  local x=mx+gap+width<=right and mx+gap or mx-gap-width
+  local y=my+gap+height<=bottom and my+gap or my-gap-height
+  x=U.clamp(x,left,math.max(left,right-width))
+  y=U.clamp(y,top,math.max(top,bottom-height))
+  I.DrawList_AddRectFilled(d,x,y,x+width,y+height,T.panel2,4)
+  I.DrawList_AddText(d,x+pad_x,y+pad_y,T.text,text)
 end
 
 local function draw_placement_preview(app,d,v,mx,my,hover)
   local I,T,s=app.ImGui,app.theme,app.settings
   local length=Grid.note_length(s)
   if app.gesture or hover or s.mode=='razor' or s.mode=='slice' or s.mode=='glue' or mx<v.x or mx>v.x+v.w or my<v.y or my>v.y+v.h then return end
+  if s.mode=='chord' and not I.IsWindowHovered(app.ctx) then return end
   local raw_q=v:qn_from_x(mx); local alt=I.IsKeyDown(app.ctx,I.Mod_Alt); local q=alt and raw_q or U.snap_time(s,raw_q)
-  q=math.max(app.item_start_qn,q)
-  if q>=app.item_end_qn then return end
-  local hover_pitch=v:pitch_from_y(my); local root=hover_pitch; if s.scale_snap then root=require('src.harmony_regions').snap(app,q,root) end
-  local pitches=s.mode=='chord' and chord_pitches(app,root,q) or {root}
-  if s.mode=='chord'and app.harmony_stamp then root=app.harmony_stamp.root end
-  local x1,x2=math.max(v.x,v:x_from_qn(q)),math.min(v.x+v.w,v:x_from_qn(q+length))
+  local first,last=app.item_start_qn,app.item_end_qn
+  if s.mode=='chord' then first,last=stamp_bounds(app) end
+  q=math.max(first,q)
+  if q>=last then return end
+  local hover_pitch=v:pitch_from_y(my)
+  local ending=math.min(q+length,last)
+  local notes,pitches,root
+  if s.mode=='chord' then
+    app.stamp_last_hover={pitch=hover_pitch,qn=q}
+    notes,pitches,root=app.music.stamp_notes(s,hover_pitch,q,ending)
+  else
+    root=s.scale_snap and require('src.harmony_regions').snap(app,q,hover_pitch) or hover_pitch
+    notes={{pitch=root,qn=q,vel=s.velocity}}
+  end
+  local x1,x2=math.max(v.x,v:x_from_qn(q)),math.min(v.x+v.w,v:x_from_qn(ending))
   local track_col=U.track_color(Take.track(app.take),T.note)
-  for _,pitch in ipairs(pitches)do if v:is_pitch_visible(pitch)then
-    local base=require('src.note_colors').base(s,T,{pitch=pitch,chan=s.channel or 0,vel=s.velocity},track_col)
-    local color=U.color_scale(base,.72+.28*(s.velocity/127));local y=v:y_from_pitch(pitch)
-    I.DrawList_AddRectFilled(d,x1+1,y+1,x2-1,y+s.row_height-2,(color&0xFFFFFF00)|0x66,3)
-    I.DrawList_AddRect(d,x1+1,y+1,x2-1,y+s.row_height-2,(U.color_scale(color,1.18)&0xFFFFFF00)|0xCC,3,I.DrawFlags_None,1)
+  for _,note in ipairs(notes)do if v:is_pitch_visible(note.pitch)then
+    local left=math.max(v.x,v:x_from_qn(note.qn))
+    local base=require('src.note_colors').base(s,T,{pitch=note.pitch,chan=s.channel or 0,vel=note.vel},track_col)
+    local color=U.color_scale(base,.72+.28*(note.vel/127));local y=v:y_from_pitch(note.pitch)
+    if left+2<x2 then
+      I.DrawList_AddRectFilled(d,left+1,y+1,x2-1,y+s.row_height-2,(color&0xFFFFFF00)|0x66,3)
+      I.DrawList_AddRect(d,left+1,y+1,x2-1,y+s.row_height-2,(U.color_scale(color,1.18)&0xFFFFFF00)|0xCC,3,I.DrawFlags_None,1)
+    end
   end end
   if s.mode=='chord' then
-    local anchor_present=false; for _,pitch in ipairs(pitches) do if pitch==hover_pitch then anchor_present=true; break end end
-    if not app.harmony_stamp and not anchor_present and v:is_pitch_visible(hover_pitch) then
+    local anchor_present=false; for _,note in ipairs(notes) do if note.pitch==hover_pitch then anchor_present=true; break end end
+    if not anchor_present and v:is_pitch_visible(hover_pitch) then
       -- Inversions can move every sounding note away from the pointer pitch.
       -- Keep a hollow note under the mouse to show the non-inserted anchor.
       local anchor_y=v:y_from_pitch(hover_pitch)
       I.DrawList_AddRect(d,x1+1,anchor_y+1,x2-1,anchor_y+s.row_height-2,T.hint,3,I.DrawFlags_None,1.5)
     end
   end
-  if s.note_mouse_info~=false then I.DrawList_AddText(d,U.clamp(mx+12,v.x,v.x+v.w-110),U.clamp(my+10,v.y,v.y+v.h-18),T.preview_text,U.pitch_name(root)..'  Vel '..tostring(s.velocity)..'  Ch '..tostring((s.channel or 0)+1)) end
+  local details=s.note_mouse_info~=false and ('  Vel '..tostring(s.velocity)..'  Ch '..tostring((s.channel or 0)+1)) or nil
+  if pitches and s.stamp_show_chord_name~=false then return stamp_cursor_name(app.music,pitches,root),details end
+  if details then I.DrawList_AddText(d,U.clamp(mx+12,v.x,v.x+v.w-110),U.clamp(my+10,v.y,v.y+v.h-18),T.preview_text,U.pitch_name(root)..details) end
 end
 
 local function draw_selection_bounds(app,d,v,notes,mx,my,all_notes)
@@ -794,6 +868,10 @@ local function note_context(app)
   if I.BeginPopup(c,'##note_context') then
     local count=Selection.count(app.selection); I.TextDisabled(c,string.format('%d note%s',count,count==1 and '' or 's')); I.Separator(c)
     if I.MenuItem(c,'Duplicate') then if app.multi_edit_mode then Sources.duplicate(app)else app.clipboard.duplicate(app)end end
+    if I.MenuItem(c,'Notes to Chords…',nil,false,count>0) then app.notes_to_chords_requested=true end
+    if I.MenuItem(c,'Harmonize selected notes…',nil,false,count>0) then
+      app.progression_harmonize,app.progression_open,app.progression_focus=true,true,true
+    end
     if I.MenuItem(c,'Mute') then mute_selected(app,true) end
     if I.MenuItem(c,'Unmute') then mute_selected(app,false) end
     if I.MenuItem(c,'Delete') then delete_selected(app) end
@@ -1169,24 +1247,29 @@ local function begin_gesture(app,take,v,notes,hit,edge,mx,my,mods,double_click)
   elseif s.mode=='chord' then
     local length=Grid.note_length(s); local raw_q=v:qn_from_x(mx); local q=mods.alt and raw_q or U.snap_time(s,raw_q); q=math.max(app.item_start_qn,q); local root=v:pitch_from_y(my)
     if q>=app.item_end_qn then return end
-    if s.scale_snap then root=require('src.harmony_regions').snap(app,q,root) end
-    local start=reaper.MIDI_GetPPQPosFromProjQN(take,q); local ending=reaper.MIDI_GetPPQPosFromProjQN(take,math.min(app.item_end_qn,q+length)); local pitches=chord_pitches(app,root,q)
-    local preview,preview_voices={},{}; Selection.clear(app.selection)
+    local end_qn=math.min(app.item_end_qn,q+length)
+    local start=reaper.MIDI_GetPPQPosFromProjQN(take,q)
+    local ending=reaper.MIDI_GetPPQPosFromProjQN(take,end_qn)
+    local notes,pitches=app.music.stamp_notes(s,root,q,end_qn)
+    for _,note in ipairs(notes) do note.start=reaper.MIDI_GetPPQPosFromProjQN(take,note.qn) end
+    local preview_voices={}; Selection.clear(app.selection)
     do
-      local base=app.edit:note_count(take); local items={}; app.edit:begin('ReaRoll: draw '..s.chord_name..' chord',take)
-      local ok,inserted=app.edit:insert_draw_chord(take,start,ending,pitches,s.velocity,s.channel,true)
+      local items={}; app.edit:begin('ReaRoll: draw '..s.chord_name..' chord',take)
+      local ok,inserted=app.edit:insert_draw_chord(take,start,ending,pitches,s.velocity,s.channel,true,false,notes)
       if not ok then app.edit:cancel();app.cache:rebuild();return end
-      for _,entry in ipairs(inserted)do
+      local latest=start
+      for i,entry in ipairs(inserted)do
         local pitch,index,allocated_channel=entry.pitch,entry.index,entry.chan
-        preview[#preview+1]=pitch;preview_voices[#preview_voices+1]={pitch=pitch,channel=allocated_channel}
-        local n={id='chord:'..tostring(index),index=index,s=start,e=ending,pitch=pitch,vel=s.velocity,chan=allocated_channel,muted=false}
-        app.cache.notes[#app.cache.notes+1]=n;items[#items+1]={note=n,index=index,s=start,e=ending,pitch=pitch,vel=s.velocity};Selection.add(app.selection,n.id)
+        preview_voices[i]=stamp_voice(notes[i],allocated_channel,q)
+        latest=math.max(latest,entry.s)
+        local n={id='chord:'..tostring(index),index=index,s=entry.s,e=ending,pitch=pitch,vel=entry.vel,chan=allocated_channel,muted=false}
+        app.cache.notes[#app.cache.notes+1]=n;items[#items+1]={note=n,index=index,s=n.s,e=ending,pitch=pitch,vel=n.vel};Selection.add(app.selection,n.id)
       end
-      app.gesture={kind='chord_draw',mx=mx,start=start,last_e=ending,items=items}
+      app.gesture={kind='chord_draw',mx=mx,start=start,latest=latest,last_e=ending,items=items}
     end
-    local separate=s.mpe_enabled
-    for _,voice in ipairs(preview_voices)do if voice.channel~=s.channel then separate=true;break end end
-    if separate then app.audition:play_voices(preview_voices,s.velocity)else app.audition:play_many(preview,s.velocity,s.channel)end; app.chord_preview=true
+    if app.audition:play_voices(preview_voices,s.velocity) then
+      app.gesture.stamp_voices=app.audition.voices
+    end
   elseif s.mode=='paint' then
     local occupied={}
     for _,n in ipairs(app.cache:get(true)) do local nq=U.snap(reaper.MIDI_GetProjQNFromPPQPos(take,n.s),s.grid_qn); occupied[string.format('%.6f:%d:%d',nq,n.pitch,n.chan or 0)]=true end
@@ -1321,13 +1404,30 @@ local function update_gesture(app,take,v,mx,my,mods)
   elseif g.kind=='draw' or g.kind=='chord_draw' then
     if not g.dragged and math.abs(mx-g.mx)<4 then return end
     g.dragged=true
-    local raw_q=v:qn_from_x(mx); local start_qn=reaper.MIDI_GetProjQNFromPPQPos(take,g.start); local q=mods.alt and raw_q or U.snap_time(s,raw_q,start_qn); local minimum=(U.snap_mode(s)~='off' and s.grid_qn or 1/v.ppq_per_qn); q=U.clamp(q,minimum+start_qn,app.item_end_qn); local e=reaper.MIDI_GetPPQPosFromProjQN(take,q)
-    if e~=g.last_e then
-      local indices={};if g.items then for _,a in ipairs(g.items)do indices[#indices+1]=a.index end else indices[1]=g.index end
-      if app.edit:resize_draw(take,indices,e)then
-        local function sync(note,index)local current=app.edit.active.notes[index+1];note.e=current.e;note.chan=current.chan end
-        if g.items then for _,a in ipairs(g.items)do sync(a.note,a.index)end else sync(g.note,g.index)end
-        g.last_e=e
+    local function ppq(qn) return reaper.MIDI_GetPPQPosFromProjQN(take,qn) end
+    local raw_q=v:qn_from_x(mx)
+    local anchor=reaper.MIDI_GetProjQNFromPPQPos(take,g.start)
+    local q=mods.alt and raw_q or U.snap_time(s,raw_q,anchor)
+    local minimum=not mods.alt and U.snap_mode(s)~='off' and s.grid_qn or 1/v.ppq_per_qn
+    local spread=(g.latest or g.start)-g.start
+    local first,last=ppq(app.item_start_qn),ppq(app.item_end_qn)
+    local start,ending=g.start,g.start
+    if (q<anchor or q==anchor and mx<g.mx) and first+spread+1<=g.start then
+      start=math.max(first,math.min(ppq(math.min(q,anchor-minimum)),g.start-spread-1))
+    else
+      ending=math.min(last,math.max(ppq(math.max(q,anchor+minimum)),g.start+spread+1))
+    end
+    if start~=(g.last_s or g.start) or ending~=g.last_e then
+      local indices,starts={},{}
+      for i,note in ipairs(g.items) do
+        indices[i],starts[i]=note.index,start+(note.s-g.start)
+      end
+      if app.edit:resize_draw(take,indices,ending,starts) then
+        for _,entry in ipairs(g.items) do
+          local current=app.edit.active.notes[entry.index+1]
+          entry.note.s,entry.note.e,entry.note.chan=current.s,current.e,current.chan
+        end
+        g.last_s,g.last_e=start,ending
       end
     end
   elseif g.kind=='paint' then
@@ -1394,6 +1494,53 @@ local function update_gesture(app,take,v,mx,my,mods)
       if g.pitch then app.edit:set_pitch(take,a.index,ppq,value) elseif g.status then app.edit:set_message(take,a.index,ppq,value) else app.edit:set_cc(take,a.index,ppq,value) end
     end; g.last_dq,g.last_dv=dq,dv end
   end
+end
+
+local function stamp_wheel(app,v,mx,my,hover)
+  local I,c,s=app.ImGui,app.ctx,app.settings
+  if s.mode~='chord' or s.mpe_pitch_edit or hover or app.gesture
+    or app.transform_preview or app.control_wheel_consumed or not I.IsWindowHovered(c)
+    or not U.contains(mx,my,v.x,v.y,v.x+v.w,v.y+v.h) then return end
+  local wheel=I.GetMouseWheel(c)
+  if wheel==0 then return end
+  local mods=U.wheel_mods(I,c)
+  if not mods.alt or mods.ctrl then return end
+  local first,last=stamp_bounds(app)
+  local q=math.max(first,v:qn_from_x(mx))
+  if q>=last then return end
+  app.control_wheel_consumed=true
+  local step=wheel>0 and 1 or -1
+  local size=U.clamp(math.floor(s.diatonic_size or 3),3,7)
+  local changed
+  if mods.shift then
+    local intervals=s.stamp_intervals or app.music.chords[s.chord_name] or app.music.chords.Major
+    local count=s.stamp_follow_scale and size or #intervals
+    local previous=U.clamp(s.stamp_inversion or 0,0,count-1)
+    s.stamp_inversion=(previous+step)%count
+    changed=s.stamp_inversion~=previous
+  elseif s.stamp_follow_scale then
+    s.diatonic_size=U.clamp(size+step,3,7)
+    s.stamp_inversion=U.clamp(s.stamp_inversion or 0,0,s.diatonic_size-1)
+    changed=s.diatonic_size~=size
+  else
+    local order=app.music.chord_order
+    local index=1
+    for position,name in ipairs(order) do if name==s.chord_name then index=position; break end end
+    local name=order[U.clamp(index+step,1,#order)]
+    changed=name~=s.chord_name
+    s.chord_name=name
+    local count=#app.music.chords[name]
+    s.stamp_inversion=U.clamp(s.stamp_inversion or 0,0,count-1)
+    if not app.music.supports_voicing(s.stamp_voicing,count) then s.stamp_voicing='Close' end
+  end
+  if not changed or s.stamp_audition_changes==false then return end
+  local voices={}
+  local root=v:pitch_from_y(my)
+  for index,note in ipairs(app.music.stamp_notes(s,root,q,math.min(q+Grid.note_length(s),last))) do
+    voices[index]=stamp_voice(note,s.channel or 0,q)
+  end
+  app.stamp_sample_due=nil
+  app.audition:play_voices(voices,s.velocity,s.stamp_preview_seconds or stamp_preview.default)
 end
 
 local function wheel_navigation(app,v,mx,my,hover,hovered)
@@ -1506,7 +1653,8 @@ local function finish_gesture(app,notes)
     if g.items then for _,a in ipairs(g.items) do wanted[#wanted+1]={s=a.note.s,e=a.note.e,pitch=a.note.pitch,vel=a.note.vel,chan=a.note.chan} end end
     app.edit:finish(); app.cache:rebuild(); reselect(app,wanted)
   end
-  app.audition:stop(); app.gesture=nil
+  if not g.stamp_voices or app.audition.voices==g.stamp_voices then app.audition:stop() end
+  app.gesture=nil
 end
 
 function C.draw(app)
@@ -1575,12 +1723,18 @@ function C.draw(app)
   local interaction_channel;if s.edit_all_channels==false and not(s.mpe_pitch_edit and s.mpe_enabled)and s.mode~='select' and s.mode~='slice' then interaction_channel=s.channel or 0 end
   local inside_item=app.multi_edit_mode or mx>=v:x_from_qn(app.item_start_qn) and mx<=v:x_from_qn(app.item_end_qn)
   local hover,edge=hit_note_inside(inside_item,v,notes,mx,my,s.row_height,interaction_channel)
+  if not phrase_popup_open then stamp_wheel(app,v,mx,my,hover) end
   local glue_hover=nil
   if s.mode=='glue' then local best=math.huge; for _,boundary in ipairs(glue_boundaries(notes,edit_channel(s))) do local bx,by=v:x_from_ppq(boundary.ppq),v:y_from_pitch(boundary.pitch); local distance=by and math.sqrt((mx-bx)^2+(my-(by+s.row_height*.5))^2) or math.huge; if distance<=10 and distance<best then glue_hover,best=boundary,distance end end end
   local hover_pitch=nil; if my>=gy and my<=gy+grid_h and mx>=x0 and mx<=gx+v.w then hover_pitch=v:pitch_from_y(my) end
   local d=I.GetWindowDrawList(c)
   local playhead=playhead_visual(app,v)
-  draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch)
+  local play_ppq
+  if app.follow_playback_time and (s.note_playback_animation~=false or s.playback_key_highlight) then
+    play_ppq=reaper.MIDI_GetPPQPosFromProjTime(take,app.follow_playback_time)
+  end
+  local playback_keys=playback_key_pitches(app,source_notes,play_ppq,item_ppq0,item_ppq1)
+  draw_background(app,d,v,x0,y0,key_w,ruler_h,grid_h,hover_pitch,playback_keys)
   I.DrawList_PushClipRect(d,gx,gy,gx+v.w,gy+grid_h,true); draw_playhead_pass(app,d,playhead,gy,gy+grid_h,false); I.DrawList_PopClipRect(d)
   local status=string.format('%s  ·  V%d  ·  %s',s.mode:sub(1,1):upper()..s.mode:sub(2),s.velocity,s.adaptive_grid and 'Auto' or string.format('G %.3g',s.grid_qn))
   local overlap=require('src.overlap_mode').state(app);if overlap then
@@ -1601,9 +1755,10 @@ function C.draw(app)
     status=(hover.source and hover.source.name..' / 'or '')..U.pitch_name(hover.pitch)..'  ·  V'..hover.vel..stack_text..'  ·  '..status
   end
   I.DrawList_PushClipRect(d,gx,gy,gx+v.w,gy+grid_h,true)
-  local note_play_ppq=nil
-  if s.note_playback_animation~=false and reaper.GetPlayState and (reaper.GetPlayState()&1)~=0 then note_play_ppq=reaper.MIDI_GetPPQPosFromProjTime(take,reaper.GetPlayPosition()) end
-  local ghost_hover=draw_ghost_notes(app,d,v,mx,my); if not phrase_popup_open and not s.mpe_pitch_edit then draw_placement_preview(app,d,v,mx,my,hover or ghost_hover) end
+  local note_play_ppq=s.note_playback_animation~=false and play_ppq or nil
+  draw_ghost_notes(app,d,v)
+  local stamp_name,stamp_details
+  if not phrase_popup_open and not s.mpe_pitch_edit then stamp_name,stamp_details=draw_placement_preview(app,d,v,mx,my,hover) end
   local active_left=app.multi_edit_mode and gx or U.clamp(v:x_from_qn(app.item_start_qn),gx,gx+v.w); local active_right=app.multi_edit_mode and gx+v.w or U.clamp(v:x_from_qn(app.item_end_qn),gx,gx+v.w)
   local stretch_hot=false
   if active_right>active_left then
@@ -1629,7 +1784,10 @@ function C.draw(app)
     lx1,lx2=math.max(gx,lx1),math.min(gx+v.w,lx2)
     if lx2>lx1 then I.DrawList_AddRectFilled(d,lx1,y0,lx2,y0+ruler_h,0x6389F544); I.DrawList_AddLine(d,lx1,y0,lx1,gy+grid_h,0x6389F566); I.DrawList_AddLine(d,lx2,y0,lx2,gy+grid_h,0x6389F566) end
   end
-  I.DrawList_PushClipRect(d,gx,gy,gx+v.w,gy+grid_h,true); draw_playhead_pass(app,d,playhead,gy,gy+grid_h,true); I.DrawList_PopClipRect(d)
+  I.DrawList_PushClipRect(d,gx,gy,gx+v.w,gy+grid_h,true)
+  draw_playhead_pass(app,d,playhead,gy,gy+grid_h,true)
+  if stamp_name then draw_stamp_cursor_name(app,d,v,mx,my,stamp_name,stamp_details) end
+  I.DrawList_PopClipRect(d)
   local status_w,status_h=I.CalcTextSize(c,status)
   if status_w<v.w*.62 then
     local chip_right=x0+aw; local sx=chip_right-status_w-6
@@ -1786,12 +1944,31 @@ function C.draw(app)
   if navigation_hovered and I.IsMouseClicked(c,I.MouseButton_Middle) then app.gesture={kind='pan',mx=mx,my=my,lastx=mx,lasty=my} end
   if app.gesture and app.gesture.kind=='pan' and I.IsMouseDown(c,I.MouseButton_Middle) then v:pan(mx-app.gesture.lastx,my-app.gesture.lasty); app.gesture.lastx,app.gesture.lasty=mx,my
   elseif app.gesture and app.gesture.kind=='pan' and I.IsMouseReleased(c,I.MouseButton_Middle) then app.gesture=nil end
+  local stamp_audition=hovered and not hover and s.mode=='chord' and not app.gesture
+    and not app.transform_preview and not mods.ctrl and not mods.shift
+    and I.IsMouseClicked(c,I.MouseButton_Right)
+  if stamp_audition then
+    local q=v:qn_from_x(mx)
+    if not mods.alt then q=U.snap_time(s,q) end
+    local first,last=stamp_bounds(app)
+    q=math.max(first,q)
+    local root=v:pitch_from_y(my)
+    if q<last then
+      local voices={}
+      for i,note in ipairs(app.music.stamp_notes(s,root,q,math.min(q+Grid.note_length(s),last))) do
+        voices[i]=stamp_voice(note,s.channel,q)
+      end
+      if app.audition:play_voices(voices,s.velocity) then
+        app.stamp_hold={voices=app.audition.voices,button=I.MouseButton_Right}
+      end
+    end
+  end
   if app.multi_edit_mode then
-    Sources.interact(app,v,hovered,mx,my,mods,hover,edge,{begin=begin_gesture,update=update_gesture,finish=finish_gesture,stretch=stretch_hot})
+    Sources.interact(app,v,hovered,mx,my,mods,hover,edge,{begin=begin_gesture,update=update_gesture,finish=finish_gesture,stretch=stretch_hot,stamp_audition=stamp_audition})
     if app.gesture and app.gesture.kind~='pan' then if auto_scroll(app,v,mx,my)then v:set_geometry(gx,gy,v.w,grid_h,take,source_start,source_end)end end
   else
   local right_action=Mouse.value(s,'right_note')
-  if hovered and I.IsMouseClicked(c,I.MouseButton_Right) and not app.gesture and (not hover or right_action=='Marquee') then
+  if not stamp_audition and hovered and I.IsMouseClicked(c,I.MouseButton_Right) and not app.gesture and (not hover or right_action=='Marquee') then
     app.gesture={kind='marquee',x1=mx,y1=my,x2=mx,y2=my,qn1=v:qn_from_x(mx),qn2=v:qn_from_x(mx),pitch1=v:pitch_from_y(my),pitch2=v:pitch_from_y(my),button=I.MouseButton_Right,add=mods.ctrl or mods.shift}
     if not app.gesture.add then Selection.clear(app.selection) end
   elseif hovered and I.IsMouseClicked(c,I.MouseButton_Right) and hover and (mods.alt or right_action=='Actions') then
@@ -1805,8 +1982,7 @@ function C.draw(app)
       if not Selection.has(app.selection,hover.id) then Selection.set_only(app.selection,hover.id) end; app.property_velocity=hover.vel; app.property_channel=hover.chan+1; app.property_muted=hover.muted; I.OpenPopup(c,'##note_properties')
     end
   elseif hovered and I.IsMouseClicked(c,I.MouseButton_Left) and not app.gesture then
-    if not hover and ghost_hover then app:focus_take(ghost_hover.take,ghost_hover)
-    elseif stretch_hot then begin_stretch(app,take,v,mx) else begin_gesture(app,take,v,notes,hover,edge,mx,my,mods,I.IsMouseDoubleClicked(c,I.MouseButton_Left)) end
+    if stretch_hot then begin_stretch(app,take,v,mx) else begin_gesture(app,take,v,notes,hover,edge,mx,my,mods,I.IsMouseDoubleClicked(c,I.MouseButton_Left)) end
   end
   local gesture_button=app.gesture and app.gesture.button or I.MouseButton_Left
   if app.gesture and I.IsMouseDown(c,gesture_button) then
@@ -1855,8 +2031,7 @@ function C.draw(app)
     local pitch=v:pitch_from_y(my)
     if app.key_preview_pitch~=pitch then
       if s.mode=='chord' and not v.mapped then
-        local root=pitch; if s.scale_snap then root=app.music.snap(s.scale_root,s.scale_name,root) end
-        app.audition:play_many(chord_pitches(app,root),s.velocity,s.channel)
+        app.audition:play_many(app.music.stamp_pitches(s,pitch),s.velocity,s.channel)
       else app.audition:play(pitch,s.velocity,s.channel) end
       app.key_preview_pitch=pitch
     end
@@ -2141,12 +2316,14 @@ function C.draw(app)
   if app.multi_edit_mode then Sources.controller_context(app)end
   draw_scrollbars(app,d,v,gx,gy,grid_h,lane_top,lane_content_h,hbar_h,vbar_w,mx,my)
   if not app.expression_toolbar_external then LaneTools.draw(app,gx,phrase_y,v.w,lane_tools_h)end
-  if app.chord_preview and I.IsMouseReleased(c,I.MouseButton_Left) then app.audition:stop(); app.chord_preview=nil end
   if not gesture_cancelled and (s.mode~='razor' or app.controller_selection_active and app.razor_focus~='controller') then if not require('src.ui.expression_direct').keys(app)and not (app.multi_edit_mode and require('src.ui.multi_slides').keys(app)or not app.multi_edit_mode and require('src.ui.slide_targets').keys(app))then keyboard_shortcuts(app,take,notes)end end
 end
 
 function C.draw_empty(app,track)
   local I,c,T,s=app.ImGui,app.ctx,app.theme,app.settings
+  local playback_keys={}
+  app.audition:highlight_pitches(playback_keys)
+  local PianoKeys=require 'src.ui.piano_keys'
   -- An empty roll has no item scrollbar to reveal a saved item viewport.
   -- Start each empty-track session at project zero, then allow manual navigation.
   if app.empty_view_track~=track then
@@ -2175,6 +2352,7 @@ function C.draw_empty(app,track)
     local color=key.pitch%12==0 and T.c_key or T.white_key; local top_color=key.pitch%12==0 and T.c_key_top or T.white_key_top
     I.DrawList_AddRectFilledMultiColor(d,x0,key.top,gx-1,key.bottom,top_color,top_color,color,color)
     I.DrawList_AddLine(d,x0,key.bottom,gx-1,key.bottom,T.key_border)
+    PianoKeys.highlight_key(app,d,key,x0,gx-1,playback_keys)
     if key.pitch%12==0 and s.row_height>=11 then local label=U.pitch_name(key.pitch); local tw,th=I.CalcTextSize(c,label); I.DrawList_AddText(d,gx-tw-4,(key.top+key.bottom-(th or 12))*.5,T.black_key,label) end
   end
   for _,key in ipairs(black_keys) do
@@ -2183,6 +2361,8 @@ function C.draw_empty(app,track)
     I.DrawList_AddRectFilled(d,x0,top_y,right_x,bottom_y,T.black_key,2,corners)
     I.DrawList_AddLine(d,x0+1,top_y+1,right_x-2,top_y+1,T.black_key_top,1)
     I.DrawList_AddRect(d,x0,top_y,right_x,bottom_y,T.key_border,2,corners,1)
+    key.top,key.bottom=top_y,bottom_y
+    PianoKeys.highlight_key(app,d,key,x0,right_x,playback_keys)
   end
   Grid.update(app,gw/s.visible_qn)
   local step=Grid.visual_step(s.grid_qn or .25,gw/s.visible_qn); local first=math.floor(s.start_qn/step)*step

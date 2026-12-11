@@ -22,10 +22,19 @@ local function selected_key(app,d,key,left,right)
     end
   end
 end
-function M.draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch)
+function M.highlight_key(app,d,key,left,right,playback_keys)
+  if not ((app.input_notes and app.input_notes[key.pitch]) or (playback_keys and playback_keys[key.pitch])) then return end
+  local I,T=app.ImGui,app.theme
+  local corners=key.black and I.DrawFlags_RoundCornersRight or I.DrawFlags_None
+  local rounding=key.black and 2 or 0
+  I.DrawList_AddRectFilled(d,left,key.top,right,key.bottom,(T.accent&0xFFFFFF00)|155,rounding,corners)
+  I.DrawList_AddRect(d,left,key.top,right,key.bottom,T.accent,rounding,corners,1.5)
+end
+
+function M.draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch,playback_keys)
   local I,c,T,s=app.ImGui,app.ctx,app.theme,app.settings
   if v.mapped then
-    require('src.ui.drum_rows').draw(app,d,v,x0,{white_keys,black_keys},hover_pitch)
+    require('src.ui.drum_rows').draw(app,d,v,x0,{white_keys,black_keys},hover_pitch,playback_keys)
   else
   if v.fold then
     -- Fold mode is an arbitrary pitch list, so preserve one honest key per row.
@@ -63,6 +72,8 @@ function M.draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch)
     for _,key in ipairs(white_keys) do if app.key_map_selection[key.pitch] then selected_key(app,d,key,x0,v.x-1) end end
   end
 
+  for _,key in ipairs(white_keys) do M.highlight_key(app,d,key,x0,v.x-1,playback_keys) end
+
   for _,key in ipairs(black_keys) do
     local top,bottom
     if v.fold then top,bottom=key.top,key.bottom
@@ -89,15 +100,13 @@ function M.draw(app,d,v,x0,key_w,white_keys,black_keys,hover_pitch)
     end
   end
 
+  for _,key in ipairs(black_keys) do M.highlight_key(app,d,key,x0,key.right,playback_keys) end
+
   -- Pitch maps color only a compact section of each key. Note bodies retain
   -- their channel colors and the piano's black/white geometry stays legible.
   for _,keys in ipairs({white_keys,black_keys}) do
     for _,key in ipairs(keys) do
       local right=key.right or v.x-1; local color=app.key_colors and app.key_colors[key.pitch]
-      if app.input_notes and app.input_notes[key.pitch]then
-        I.DrawList_AddRectFilled(d,x0,key.top,right,key.bottom,(T.accent&0xFFFFFF00)|155,key.black and 2 or 0)
-        I.DrawList_AddRect(d,x0,key.top,right,key.bottom,T.accent,key.black and 2 or 0,I.DrawFlags_None,1.5)
-      end
       if key.black and app.key_mapping_mode and app.key_map_selection and app.key_map_selection[key.pitch] then
         selected_key(app,d,key,x0,right)
       end

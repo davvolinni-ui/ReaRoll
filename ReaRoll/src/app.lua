@@ -132,25 +132,16 @@ function App:poll_take()
     local duration=math.max(.25,self.item_end_qn-self.item_start_qn); self.settings.visible_qn=math.max(1,duration*1.2); self.settings.start_qn=math.max(0,self.item_start_qn-(self.settings.visible_qn-duration)*.5)
     self.key_map_track=reaper.GetMediaItemTake_Track and reaper.GetMediaItemTake_Track(take) or nil; self.key_colors=KeyMap.load_track(self.key_map_track)
     if self.key_map_track then self.last_take_by_track[tostring(self.key_map_track)]=take end
-    if self.pending_note_select and self.pending_note_select.take==take then
-      local target=self.pending_note_select; self.cache:rebuild()
-      for _,n in ipairs(self.cache.notes) do
-        local q=reaper.MIDI_GetProjQNFromPPQPos(take,n.s)
-        if n.pitch==target.pitch and math.abs(q-target.qn)<.001 then Selection.set_only(self.selection,n.id); break end
-      end
-      self.pending_note_select=nil
-    end
   else self.take_name='No MIDI take selected'; self.key_map_track=nil; self.key_colors={} end
   require('src.mpe_detect').poll(self)
 end
 function App:save_key_colors() KeyMap.save_track(self.key_map_track,self.key_colors) end
-function App:focus_take(take,note)
+function App:focus_take(take)
   if not Take.valid(take) then return false end
   local item=Take.item(take); if not item then return false end
   if reaper.SelectAllMediaItems then reaper.SelectAllMediaItems(0,false) end
   if reaper.SetMediaItemSelected then reaper.SetMediaItemSelected(item,true) end
   if reaper.UpdateArrange then reaper.UpdateArrange() end
-  if note then self.pending_note_select={take=take,pitch=note.pitch,qn=note.s_qn} end
   self.next_take_poll=0; self:poll_take(); return true
 end
 function App:create_empty_item(track,qn)
@@ -292,6 +283,7 @@ function App:shutdown()
 end
 function App:frame()
   require('src.controller_points').check(self)
+  self.audition:advance()
   local I,c=self.ImGui,self.ctx
   if I.GetFrameCount then
     local frame=I.GetFrameCount(c)
@@ -302,6 +294,10 @@ function App:frame()
     self.last_ui_frame=frame
   end
   self.control_wheel_consumed=false
+  if self.stamp_hold and not I.IsMouseDown(c,self.stamp_hold.button) then
+    if self.audition.voices==self.stamp_hold.voices then self.audition:stop() end
+    self.stamp_hold=nil
+  end
   self:poll_take();require('src.instrument_map').refresh(self);require('src.harmony_regions').refresh(self);require('src.input_monitor').update(self); local T=self.theme
   self:flush_property_wheel(false)
   require('src.chord_track').refresh(self)

@@ -13,12 +13,13 @@ local function scale(app) return U.clamp(app.settings.ui_scale or 1,.8,1.5) end
 local function width(app) return math.max(1,(app.ImGui.GetContentRegionAvail(app.ctx))) end
 -- Cards use the current suite colors and reserve real ImGui items, so their
 -- hit areas and layout remain aligned at every UI scale.
-local function card(app,id,label,detail,selected,w,h,dots)
+function M.card(app,id,label,detail,selected,w,h,dots)
   local I,c,T=app.ImGui,app.ctx,app.theme; local z=scale(app)
   local x,y=I.GetCursorScreenPos(c)
   local clicked=I.InvisibleButton(c,'##harmony_'..id,w,h)
   local hot=I.IsItemHovered(c); local d=I.GetWindowDrawList(c)
-  local accent=app.theme_state.colors.scale_highlight or T.accent
+  local colors=app.theme_state and app.theme_state.colors
+  local accent=colors and colors.scale_highlight or T.accent
   local bg=blend(T.panel,T.text,hot and .10 or .045)
   if selected then bg=blend(T.panel,accent,.22) end
   I.DrawList_AddRectFilled(d,x,y,x+w,y+h,bg,6*z)
@@ -45,6 +46,12 @@ local function card(app,id,label,detail,selected,w,h,dots)
   return clicked,hot
 end
 
+function M.note_names(pitches)
+  local names={}
+  for i,pitch in ipairs(pitches) do names[i]=Music.roots[pitch%12+1] end
+  return table.concat(names,'  ')
+end
+
 local function audition(app,pitches)
   if app.audition:play_many(pitches,app.settings.velocity,app.settings.channel) then
     app.harmony_audition={pitches=app.audition.pitches,until_time=reaper.time_precise()+.8}
@@ -64,25 +71,13 @@ function M.draw(app)
   if app.harmony_audition and (not app.chord_palette_open or reaper.time_precise()>=app.harmony_audition.until_time)then stop_audition(app)end
   if not app.chord_palette_open then return end
   local I,c,s=app.ImGui,app.ctx,app.settings;local z=scale(app)
-  app.harmony_stamp=nil
   I.SetNextWindowSize(c,420*z,410*z,I.Cond_FirstUseEver)
   I.SetNextWindowSizeConstraints(c,320*z,260*z,1000*z,1000*z)
   if app.harmony_focus then I.SetNextWindowFocus(c);app.harmony_focus=nil end
   local visible;visible,app.chord_palette_open=I.Begin(c,'ReaRoll / Harmony',app.chord_palette_open)
   if visible then
-    local available=width(app);local gap=8*z;local key_width=math.max(65*z,available*.25)
-    I.TextColored(c,app.theme.accent,'KEY & SCALE')
-    I.SetNextItemWidth(c,key_width)
-    if I.BeginCombo(c,'##harmony_key',Music.roots[(s.scale_root or 0)+1])then
-      for i,name in ipairs(Music.roots)do if I.Selectable(c,name,s.scale_root==i-1)then s.scale_root=i-1 end end;I.EndCombo(c)
-    end
-    Controls.number(app,s,'scale_root',0,1,0,11,'Key')
-    I.SameLine(c,0,gap);I.SetNextItemWidth(c,available-key_width-gap)
-    if I.BeginCombo(c,'##harmony_scale',s.scale_name)then
-      for _,name in ipairs(Music.scale_order)do if I.Selectable(c,name,s.scale_name==name)then s.scale_name=name end end;I.EndCombo(c)
-    end
-    Controls.choice(app,s,'scale_name','Major',Music.scale_order,'Scale')
-    I.Spacing(c)
+    local available=width(app);local gap=8*z
+    I.TextColored(c,app.theme.accent,Music.roots[s.scale_root+1]..' '..s.scale_name)
     local half=(available-gap)*.5
     app.harmony_octave=app.harmony_octave or 0
     I.SetNextItemWidth(c,half)
@@ -136,8 +131,7 @@ function M.draw(app)
     local cols=math.max(1,math.floor((width(app)+6*z)/(112*z+6*z)));local w=(width(app)-(cols-1)*6*z)/cols
     for index,entry in ipairs(entries)do
       if (index-1)%cols~=0 then I.SameLine(c,0,6*z)end
-      local names={};for _,pitch in ipairs(entry.pitches)do names[#names+1]=Music.roots[pitch%12+1]end
-      local clicked=card(app,'choice'..index,entry.label,table.concat(names,'  '),app.harmony_selected==entry.label,w,58*z)
+      local clicked=M.card(app,'choice'..index,entry.label,M.note_names(entry.pitches),app.harmony_selected==entry.label,w,58*z)
       if clicked then app.harmony_selected=entry.label;audition(app,entry.pitches)end
       if I.BeginDragDropSource(c)then
         app.harmony_drag=entry.pitches

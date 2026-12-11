@@ -277,7 +277,7 @@ function M.interact(app,v,hovered,mx,my,mods,projected,edge,hooks)
  if app.source_draw then return end
   if hovered and not popup then
     if edge then I.SetMouseCursor(c,I.MouseCursor_ResizeEW)end
-    if I.IsMouseClicked(c,I.MouseButton_Right)and not app.gesture and not state.transaction and not state.paint and not app.transform_preview then
+    if not hooks.stamp_audition and I.IsMouseClicked(c,I.MouseButton_Right)and not app.gesture and not state.transaction and not state.paint and not app.transform_preview then
       if not hit or Mouse.value(s,'right_note')=='Marquee'then Marquee.begin(app,v,mx,my,I.MouseButton_Right,mods.ctrl or mods.shift)
       elseif mods.alt or Mouse.value(s,'right_note')=='Actions'then
         if not state.selection[hit.key]then state.selection={[hit.key]=true};Model.sync(app)end

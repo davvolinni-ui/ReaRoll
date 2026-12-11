@@ -587,8 +587,7 @@ function M.draw_pitches(app,take,q,pitches,length)
   return M.paint_commit(app)
 end
 function M.draw_chord(app,take,q,pitch,length)
-  local child=require('src.phrase_scope').child_app(app,take)
-  return M.draw_pitches(app,take,q,require('src.harmony_regions').chord(child,q,pitch),length)
+  return M.draw_pitches(app,take,q,require('src.music').stamp_pitches(app.settings,pitch),length)
 end
 function M.enter(app)
   app.multi_controller_owners=nil;app.multi_controller_focus=nil;app.multi_controller_drag_signature=nil

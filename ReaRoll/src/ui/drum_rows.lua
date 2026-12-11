@@ -7,12 +7,14 @@ function M.width(app)
  for _,row in ipairs(map.rows)do if not row.hidden then width=math.max(width,app.ImGui.CalcTextSize(app.ctx,row.name)+20*z)end end
  return math.min(width,220*z)
 end
-function M.draw(app,d,v,x,groups,hover)
+function M.draw(app,d,v,x,groups,hover,playback_keys)
  local I,c,T=app.ImGui,app.ctx,app.theme
  for _,keys in ipairs(groups)do for _,key in ipairs(keys)do
   local color=key.pitch==hover and T.key_hover or T.panel
   I.DrawList_AddRectFilled(d,x,key.top,v.x-1,key.bottom,color)
-  if app.input_notes and app.input_notes[key.pitch]then I.DrawList_AddRectFilled(d,x,key.top,v.x-1,key.bottom,(T.accent&0xFFFFFF00)|90)end
+  if (app.input_notes and app.input_notes[key.pitch]) or (playback_keys and playback_keys[key.pitch]) then
+   I.DrawList_AddRectFilled(d,x,key.top,v.x-1,key.bottom,(T.accent&0xFFFFFF00)|90)
+  end
   I.DrawList_AddLine(d,x,key.bottom,v.x-1,key.bottom,T.grid)
   local label=app:note_label(key.pitch)or require('src.util').pitch_name(key.pitch)
   local available=v.x-x-12

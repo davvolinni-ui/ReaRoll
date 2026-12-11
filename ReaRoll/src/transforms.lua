@@ -139,6 +139,17 @@ end
 
 local function restore_preview(app,keep)
   local p=app.transform_preview; if not p then return false end
+  if p.expected_raw then
+    local valid=require('src.take').valid(p.take)
+    local ok,raw
+    if valid then ok,raw=reaper.MIDI_GetAllEvts(p.take,'') end
+    if not ok or raw~=p.expected_raw then
+      app.transform_preview=nil
+      app.transform_notice='The MIDI item changed outside the preview. Its changes were kept.'
+      app.cache:invalidate(); app.cc_cache:invalidate()
+      return false
+    end
+  end
   if p.settings_before then for _,key in ipairs({'pitch_bend_range','mpe_pitch_bend_range','mpe_enabled','note_expression_overlay'})do app.settings[key]=p.settings_before[key]end end
   if p.take and reaper.ValidatePtr2(0,p.take,'MediaItem_Take*') then reaper.MIDI_SetAllEvts(p.take,p.raw); reaper.MIDI_Sort(p.take); Notes.set_pairing_state(p.take,p.pairing_state) end
   app.cache:invalidate(); app.cache:rebuild(); app.cc_cache:invalidate(); app:reselect_notes(p.originals)
@@ -350,6 +361,108 @@ function M.preview_arpeggiate(app,direction,gate,octaves,swing,options)
   app.edit:finish(); app.cache:rebuild(); app:reselect_notes(wanted); reaper.UpdateArrange(); return true
 end
 
+function M.preview_notes_to_chords(app,settings)
+  local take=app.take
+  local Take=require 'src.take'
+  if app.gesture or app.edit.active or not Take.valid(take)
+    or reaper.GetMediaItemInfo_Value(Take.item(take),'C_LOCK')~=0 then return false end
+  local p=start_preview(app,'notes_to_chords')
+  if not p or not restore_preview(app,true) then return false end
+  p.expected_raw=select(2,reaper.MIDI_GetAllEvts(take,''))
+  p.invalid=true
+  app.transform_notice=nil
+  app.edit:begin_preview(take)
+  if not app.edit.active then return false end
+  local indices={}
+  for i,note in ipairs(p.originals) do indices[i]=note.index end
+  if app.edit:delete_indices(take,indices)==false then
+    app.edit:cancel()
+    app.transform_notice=app.expression_notice
+    return false
+  end
+  local wanted={}
+  local music=require 'src.music'
+  local chord_settings={}
+  for key,value in pairs(settings) do chord_settings[key]=value end
+  chord_settings.scale_snap=false
+  chord_settings.stamp_follow_scale=false
+  if settings.follow_scale then chord_settings.stamp_compound=true end
+  local keep_melody=settings.overlap_mode=='Melody' and settings.keep_melody
+  local function harmony(source)
+    local pitch=source.pitch
+    if not settings.follow_scale then
+      if settings.scale_snap then pitch=music.snap(settings.scale_root or 0,settings.scale_name,pitch) end
+      return nil,pitch
+    end
+    return music.diatonic_intervals(settings.scale_root,settings.scale_name,pitch,settings.diatonic_size)
+  end
+  table.sort(p.originals,function(left,right)
+    if left.s==right.s then return left.index<right.index end
+    return left.s<right.s
+  end)
+  local sources=p.originals
+  if settings.overlap_mode=='Melody' then
+    sources={}
+    for _,note in ipairs(p.originals) do
+      local previous=sources[#sources]
+      if not previous or previous.s~=note.s then
+        sources[#sources+1]=note
+      elseif note.pitch>previous.pitch then
+        sources[#sources]=note
+      end
+    end
+  end
+  local voiced
+  if settings.voice_leading and #sources>1 then
+    local blocks,original={},{}
+    for index,source in ipairs(sources) do
+      local block={chord_name=settings.chord_name,stamp_voicing=settings.stamp_voicing,
+        stamp_inversion=settings.stamp_inversion or 0,stamp_inversion_fixed=settings.stamp_inversion_fixed,
+        stamp_compound=chord_settings.stamp_compound,stamp_octave=chord_settings.stamp_octave}
+      block.stamp_intervals,block.root=harmony(source)
+      local pitches=music.stamp_pitches(block,block.root)
+      if keep_melody then
+        block.melody=source.pitch
+        pitches=music.melody_on_top(pitches,block.melody)
+      end
+      blocks[index],original[index]=block,pitches
+    end
+    voiced=require('src.voice_leading').choose(blocks,original)
+  end
+  for index,source in ipairs(sources) do
+    local ending=source.e
+    local following=sources[index+1]
+    if settings.overlap_mode=='Melody' and following then ending=math.min(ending,following.s) end
+    local start_qn=reaper.MIDI_GetProjQNFromPPQPos(take,source.s)
+    local end_qn=reaper.MIDI_GetProjQNFromPPQPos(take,ending)
+    chord_settings.velocity=source.vel
+    local intervals,root=harmony(source)
+    chord_settings.stamp_intervals=intervals
+    local notes,pitches=music.stamp_notes(chord_settings,root,start_qn,end_qn,voiced and voiced[index],
+      keep_melody and source.pitch or nil)
+    for _,note in ipairs(notes) do
+      note.start=math.min(ending-1,reaper.MIDI_GetPPQPosFromProjQN(take,note.qn))
+    end
+    local ok,inserted=app.edit:insert_draw_chord(take,source.s,ending,pitches,source.vel,source.chan,true,source.muted,notes)
+    if not ok then
+      app.edit:cancel()
+      app.transform_notice=app.expression_notice
+      return false
+    end
+    for _,note in ipairs(inserted) do
+      note.e=ending
+      wanted[#wanted+1]=note
+    end
+  end
+  p.invalid=app.edit:finish()==false
+  p.expected_raw=select(2,reaper.MIDI_GetAllEvts(take,''))
+  p.generated_count=not p.invalid and #wanted or 0
+  app.cache:rebuild()
+  app:reselect_notes(p.invalid and p.originals or wanted)
+  reaper.UpdateArrange()
+  return not p.invalid
+end
+
 function M.preview_strum(app,direction)
   local p=start_preview(app,'strum'); if not p then return false end; restore_preview(app,true)
   local notes={}; for _,source in ipairs(p.originals) do local n=app.cache.notes[source.index+1]; if n then notes[#notes+1]=n end end
@@ -397,8 +510,9 @@ function M.commit_preview(app)
   local ok,result=reaper.MIDI_GetAllEvts(app.take,''); if not ok then return false end
   local pairing_state=Notes.get_pairing_state(app.take)
   local wanted={}; for _,n in ipairs(Selection.list(app.selection,app.cache:get(false))) do wanted[#wanted+1]={s=n.s,e=n.e,pitch=n.pitch,vel=n.vel,chan=n.chan} end
-  local names={strum='strum',flam='flam',quantize='quantize notes',scale_quantize='quantize notes to scale',pitch='transpose notes',legato='legato',humanize='humanize',arp='arpeggiate selection',velocity='edit velocity'}
-  local name=names[p.kind] or p.kind; restore_preview(app,false)
+  local names={strum='strum',flam='flam',quantize='quantize notes',scale_quantize='quantize notes to scale',pitch='transpose notes',legato='legato',humanize='humanize',arp='arpeggiate selection',velocity='edit velocity',notes_to_chords='convert notes to chords'}
+  local name=names[p.kind] or p.kind
+  if not restore_preview(app,false) then return false end
   if p.settings_after then for _,key in ipairs({'pitch_bend_range','mpe_pitch_bend_range','mpe_enabled','note_expression_overlay'})do app.settings[key]=p.settings_after[key]end end
   app.edit:begin('ReaRoll: '..name,app.take); reaper.MIDI_SetAllEvts(app.take,result); Notes.set_pairing_state(app.take,pairing_state); app.edit:touch(); app.edit:finish(); app.cache:rebuild(); app:reselect_notes(wanted); return true
 end
@@ -518,9 +632,10 @@ M.commit_preview=function(app)
   if app.transform_preview and app.transform_preview.scoped then return false end
   return base_commit(app)
 end
-for _,name in ipairs({'preview_velocity','preview_quantize','preview_glide','preview_portamento','preview_scale_quantize','preview_pitch','preview_legato','preview_humanize','preview_arpeggiate','preview_strum','preview_flam'})do
+for _,name in ipairs({'preview_velocity','preview_quantize','preview_glide','preview_portamento','preview_scale_quantize','preview_pitch','preview_legato','preview_humanize','preview_arpeggiate','preview_strum','preview_flam','preview_notes_to_chords'})do
   local run=M[name]
   M[name]=function(app,...)
+    if name=='preview_notes_to_chords' and not app.multi_edit_mode then return run(app,...) end
     if (app.settings.phrase_scope or 'active')~='active' then return require('src.phrase_scope').preview(app,name,run,base_cancel,...)end
     return run(app,...)
   end

@@ -1,14 +1,15 @@
 -- @description ReaRoll - MIDI piano roll
--- @version 0.7.6-test
+-- @version 0.7.7-test
 -- @author Davvo
 -- @link https://forum.cockos.com/showthread.php?t=311021
 -- @about Testing release. Requires ReaImGui 0.10. See EULA.md before use.
 -- @changelog
---   Add Straight, Triplet and Dotted grid divisions through 1/128, including Auto grid.
---   Combine grid, rhythm and note length in one compact toolbar control with wheel support.
---   Keep Follow grid, Fixed and Learn from notes directly accessible; shorten fixed-length choices.
---   Fix beat/bar lines and shading splitting dotted or coarse grid cells when zoomed out.
---   Fix native macOS Command-wheel detection when key swapping is disabled; live Mac confirmation remains pending.
+--   Add Progression Builder with chord and rhythm presets, live replacements, voice leading, and melody harmonization.
+--   Add scale-aware Chord Stamp sizes, octave shift, and wheel shortcuts for chord types and inversions.
+--   Show the sounding chord before placement and sustain the audition while its stamp is dragged.
+--   Simplify Notes to Chords with live MIDI preview, voicing and octave controls, and Melody or Stack overlap handling.
+--   Redraw the toolbar icons, including distinct snap states and the MIDI Track List ghost.
+--   Improve ghost note visibility and fix MIDI Track List handling when the active item is deleted.
 -- @provides
 --   src/*.lua
 --   src/ui/*.lua

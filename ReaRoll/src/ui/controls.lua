@@ -27,6 +27,33 @@ function M.cycle(app,values,current,locked)
   index=math.max(1,math.min(#values,index+(wheel>0 and 1 or -1)))
   return values[index],true
 end
+function M.combo(app,label,values,current,format,preview)
+  local I,c=app.ImGui,app.ctx
+  format=format or tostring
+  if I.BeginCombo(c,label,preview or format(current)) then
+    local selected=current
+    for _,value in ipairs(values) do
+      if I.Selectable(c,format(value),value==current) then selected=value end
+    end
+    I.EndCombo(c)
+    return selected,selected~=current
+  end
+  local next_value=M.cycle(app,values,current)
+  return next_value,next_value~=current
+end
+
+function M.wheel_value(app,value,step,lo,hi)
+  local wheel=M.wheel(app)
+  return math.max(lo,math.min(hi,value+step*(wheel>0 and 1 or wheel<0 and -1 or 0)))
+end
+function M.milliseconds_slider(app,id,value,lo,hi,beat_ms)
+  local milliseconds=value*beat_ms
+  local minimum,maximum=lo*beat_ms,hi*beat_ms
+  local changed,amount=app.ImGui.SliderDouble(app.ctx,id,milliseconds,minimum,maximum,'%.1f ms')
+  amount=M.wheel_value(app,amount or milliseconds,1,minimum,maximum)
+  if changed or amount~=milliseconds then return amount/beat_ms end
+  return value
+end
 function M.scroll_window(app)
   local I,c=app.ImGui,app.ctx
   if not app.control_wheel_consumed and I.IsWindowHovered(c) and not I.IsAnyItemActive(c) then

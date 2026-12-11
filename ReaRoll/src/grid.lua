@@ -64,4 +64,12 @@ end
 function M.note_length(settings)
   return (settings.mode=='paint' or settings.length_follow_grid) and settings.grid_qn or settings.length_qn
 end
+function M.measure_label(qn,index)
+  if reaper.format_timestr_pos then
+    local value=reaper.format_timestr_pos(reaper.TimeMap2_QNToTime(0,qn),'',2)
+    local measure=value and value:match('^%s*([+-]?%d+)')
+    if measure then return measure end
+  end
+  return tostring((index or 0)+1)
+end
 return M

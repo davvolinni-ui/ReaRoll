@@ -78,12 +78,12 @@ local function copy_table(value,seen)
 end
 -- Resize the whole new chord atomically. A temporarily unavailable length
 -- keeps the last valid draft, rather than poisoning and cancelling the insert.
-function Edit:resize_draw(take,indices,ending)
+function Edit:resize_draw(take,indices,ending,starts)
   local a=self.active;if not a or a.take~=take then return false end
   local snapshot=#indices>1 and copy_table(a.stream)
   local touched=snapshot and copy_table(a.touched)
   local changed,note_changed,failed=a.changed,a.note_changed,a.expression_failed
-  for _,index in ipairs(indices)do if not self:set_properties(take,index,{e=ending})then
+  for i,index in ipairs(indices)do if not self:set_properties(take,index,{s=starts and starts[i],e=ending})then
     if snapshot then a.stream=snapshot;a.notes=snapshot.notes;a.touched=touched end
     a.changed,a.note_changed,a.expression_failed=changed,note_changed,failed
     return false
@@ -388,7 +388,7 @@ function Edit:insert_draw(take,s,e,pitch,vel,chan,selected,muted,voice_channel)
   end
   return ok,index,chan
 end
-function Edit:insert_draw_chord(take,s,e,pitches,vel,chan,selected,muted)
+function Edit:insert_draw_chord(take,s,e,pitches,vel,chan,selected,muted,performance)
   local a=self.active;if not a or a.take~=take then return false end
   local mapping
   if a.stream.overlap_config and self.app then
@@ -399,9 +399,11 @@ function Edit:insert_draw_chord(take,s,e,pitches,vel,chan,selected,muted)
   for i,pitch in ipairs(pitches)do
     local voice_channel
     if mapping then voice_channel=mapping[i];if voice_channel==nil then voice_channel=false end end
-    local ok,index,channel=self:insert_draw(take,s,e,pitch,vel,chan,selected,muted,voice_channel)
+    local note=performance and performance[i]
+    local start,velocity=note and note.start or s,note and note.vel or vel
+    local ok,index,channel=self:insert_draw(take,start,e,pitch,velocity,chan,selected,muted,voice_channel)
     if not ok then return false,self.app and self.app.expression_notice end
-    inserted[#inserted+1]={index=index,chan=channel,pitch=pitch}
+    inserted[#inserted+1]={index=index,chan=channel,pitch=pitch,s=start,vel=velocity}
   end
   return true,inserted
 end

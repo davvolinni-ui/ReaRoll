@@ -6,14 +6,231 @@ local Icons=require 'src.ui.icons'
 local Controls=require 'src.ui.controls'
 local GridControls=require 'src.ui.grid_controls'
 local Harmony=require 'src.ui.harmony'
+local ChordControls=require 'src.ui.chord_controls'
 local Workspace=require 'src.ui.workspace'
+local scale_roots={0,1,2,3,4,5,6,7,8,9,10,11}
+local Settings=require 'src.settings'
+local stamp_preview=Settings.stamp_preview
+local stamp_preview_strum_window=1.6
 
+local function scale_controls(app,z)
+  local I,c,s=app.ImGui,app.ctx,app.settings
+  local key_changed,scale_changed,snap_changed
+  I.SetNextItemWidth(c,58*z)
+  s.scale_root,key_changed=Controls.combo(app,'Key',scale_roots,s.scale_root,function(key) return app.music.roots[key+1] end)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Scroll to change the key.') end
+  I.SameLine(c,0,12*z)
+  I.SetNextItemWidth(c,152*z)
+  s.scale_name,scale_changed=Controls.combo(app,'Scale',app.music.scale_order,s.scale_name)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Scroll to change the scale.') end
+  snap_changed,s.scale_snap=I.Checkbox(c,'Snap pitch to scale',s.scale_snap)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Snap drawn notes and fixed chord roots to the selected scale.') end
+  I.SameLine(c,0,12*z)
+  local _
+  _,s.scale_enabled=I.Checkbox(c,'Highlight scale',s.scale_enabled)
+  return key_changed or scale_changed or snap_changed
+end
+
+local function stamp_sample(app,root,qn,hold,settings)
+  local s=settings or app.settings
+  local base=reaper.TimeMap2_QNToTime(0,qn)
+  -- Give the strum its own window. The audition holds after the last attack.
+  local ending=reaper.TimeMap2_timeToQN(0,base+stamp_preview_strum_window)
+  local voices={}
+  for i,note in ipairs(app.music.stamp_notes(s,root,qn,ending)) do
+    voices[i]={pitch=note.pitch,velocity=note.vel,channel=s.channel or 0,
+      delay=reaper.TimeMap2_QNToTime(0,note.qn)-base}
+  end
+  return app.audition:play_voices(voices,s.velocity,hold)
+end
+
+local function stamp_settings(app,z)
+  local I,c,s=app.ImGui,app.ctx,app.settings
+  local scale_changed=scale_controls(app,z)
+  I.Spacing(c)
+  local hover=app.stamp_last_hover
+  local qn=hover and hover.qn or reaper.TimeMap2_timeToQN(0,reaper.GetCursorPosition())
+  local root=hover and hover.pitch or 60+s.scale_root
+  local _,_,bpm=reaper.TimeMap_GetTimeSigAtTime(0,reaper.TimeMap2_QNToTime(0,qn))
+
+  local pitches,sounding_root=app.music.stamp_pitches(s,root)
+  I.Button(c,'Hold to hear '..app.music.chord_label(pitches,sounding_root)..'###stamp_hold')
+  if I.IsItemActivated(c) then
+    app.stamp_sample_due=nil
+    if stamp_sample(app,root,qn) then app.stamp_hold={voices=app.audition.voices,button=I.MouseButton_Left} end
+  end
+  if I.IsItemHovered(c) then
+    local names={}
+    for i,pitch in ipairs(pitches) do names[i]=U.pitch_name(pitch) end
+    I.SetTooltip(c,table.concat(names,'  '))
+  end
+  I.SameLine(c,0,12*z)
+  local _
+  _,s.stamp_audition_changes=I.Checkbox(c,'Audition on change',s.stamp_audition_changes)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Hear each choice as you scroll or change a setting.') end
+
+  local function row(label)
+    local x=I.GetCursorPosX(c)
+    I.AlignTextToFramePadding(c)
+    I.TextDisabled(c,label)
+    I.SameLine(c)
+    I.SetCursorPosX(c,x+112*z)
+  end
+  local function field(label)
+    row(label)
+    I.SetNextItemWidth(c,-1)
+    return '##'..label
+  end
+
+  local previous_hold=s.stamp_preview_seconds or stamp_preview.default
+  local _,hold=I.SliderDouble(c,field('Preview length'),previous_hold,stamp_preview.min,stamp_preview.max,'%.1f s')
+  s.stamp_preview_seconds=Controls.wheel_value(app,hold or previous_hold,.1,stamp_preview.min,stamp_preview.max)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Scroll to set how long menu auditions ring out after the last note starts.') end
+  local previous_octave=s.stamp_octave or 0
+  local _,octave=I.SliderInt(c,field('Octave shift'),previous_octave,-3,3,'%+d oct')
+  s.stamp_octave=Controls.wheel_value(app,octave or previous_octave,1,-3,3)
+  if I.IsItemHovered(c) then I.SetTooltip(c,'Shift the preview and stamped notes by octaves.') end
+  _,s.stamp_show_chord_name=I.Checkbox(c,'Show chord name by cursor',s.stamp_show_chord_name~=false)
+  local harmony_changed
+  harmony_changed,s.stamp_follow_scale=I.Checkbox(c,'Follow key and scale',s.stamp_follow_scale==true)
+  if I.IsItemHovered(c) then
+    I.SetTooltip(c,require('src.wheel').display('Alt+wheel changes chord size in scale mode or chord type in fixed mode.\nShift+Alt+wheel cycles inversions. Use both over empty grid space.'))
+  end
+  I.Separator(c)
+
+  local function strum_choice(current)
+    local choices={'Off','Up','Down'}
+    local selected=current
+    row('Strum')
+    I.BeginGroup(c)
+    for i,direction in ipairs(choices) do
+      if i>1 then I.SameLine(c,0,4*z) end
+      if direction==current then I.PushStyleColor(c,I.Col_Button,app.theme.button_on or app.theme.beat) end
+      if I.Button(c,direction..'##stamp_strum',52*z) then selected=direction end
+      if direction==current then I.PopStyleColor(c) end
+    end
+    I.EndGroup(c)
+    if selected~=current then return selected end
+    return Controls.cycle(app,choices,current)
+  end
+  local function preview_type(kind)
+    app.stamp_sample_due=nil
+    local settings=setmetatable({chord_name=kind},{__index=s})
+    stamp_sample(app,root,qn,s.stamp_preview_seconds,settings)
+  end
+
+  local changed=ChordControls.draw(app,s,{layers=true,field=field,strum_choice=strum_choice,
+    preview_type=preview_type,diatonic=s.stamp_follow_scale,sliders=true,beat_ms=60000/math.max(1,bpm or 120)})
+  if (changed or scale_changed or harmony_changed or s.stamp_octave~=previous_octave or s.stamp_preview_seconds~=previous_hold) and s.stamp_audition_changes then
+    app.stamp_sample_due=reaper.time_precise()+.075
+  end
+  if app.stamp_sample_due and reaper.time_precise()>=app.stamp_sample_due then
+    app.stamp_sample_due=nil
+    if s.stamp_audition_changes then stamp_sample(app,root,qn,s.stamp_preview_seconds) end
+  end
+  I.Separator(c)
+  if I.MenuItem(c,'Notes to Chords…',nil,false,Selection.count(app.selection)>0) then app.notes_to_chords_requested=true end
+  if I.MenuItem(c,'Open Progression Builder') then app.progression_open,app.progression_focus=true,true end
+  if I.MenuItem(c,'Open Harmony Library') then Harmony.open(app) end
+end
+
+local function draw_stamp_popup(app,z)
+  local I,c=app.ImGui,app.ctx
+  if I.IsPopupOpen(c,'##stamp_settings') then
+    I.SetNextWindowSizeConstraints(c,390*z,0,510*z,math.huge)
+  end
+  if I.BeginPopup(c,'##stamp_settings',I.WindowFlags_NoScrollWithMouse) then
+    stamp_settings(app,z)
+    Controls.scroll_window(app)
+    I.EndPopup(c)
+  else
+    app.stamp_sample_due=nil
+  end
+end
+
+local function notes_to_chords(app,z)
+  local I,c=app.ImGui,app.ctx
+  local title='Notes to Chords'
+  if app.notes_to_chords_requested then
+    app.notes_to_chords_requested=nil
+    if Selection.count(app.selection)>0 and not (app.transform_preview or app.gesture or app.edit.active) then
+      app.notes_to_chords_dialog={settings=Settings.load_notes_to_chords(app.settings),refresh=true}
+      I.OpenPopup(c,title)
+    end
+  end
+  local dialog=app.notes_to_chords_dialog
+  if not dialog then return end
+  I.SetNextWindowSizeConstraints(c,400*z,0,440*z,math.huge)
+  local flags=I.WindowFlags_NoScrollWithMouse|I.WindowFlags_AlwaysAutoResize
+  if I.BeginPopupModal(c,title,nil,flags) then
+    local settings=dialog.settings
+    local scale_changed
+    scale_changed,settings.follow_scale=I.Checkbox(c,'Follow key and scale',settings.follow_scale)
+    if settings.follow_scale then
+      I.SameLine(c)
+      I.TextDisabled(c,app.music.roots[settings.scale_root+1]..' '..settings.scale_name)
+    end
+    I.PushItemWidth(c,205*z)
+    local changed=ChordControls.draw(app,settings,{diatonic=settings.follow_scale,
+      hide_inversion=true,hide_strum=true,hide_velocity=true})
+    local previous_octave=settings.stamp_octave
+    local _,octave=I.SliderInt(c,'Octave shift',previous_octave,-3,3,'%+d oct')
+    settings.stamp_octave=Controls.wheel_value(app,octave or previous_octave,1,-3,3)
+    changed=changed or scale_changed or settings.stamp_octave~=previous_octave
+
+    if I.CollapsingHeader(c,'More') then
+      local overlap_changed,leading_changed
+      settings.overlap_mode,overlap_changed=Controls.combo(app,'Overlapping notes',{'Melody','Stack'},settings.overlap_mode)
+      if I.IsItemHovered(c) then
+        I.SetTooltip(c,'Melody uses the highest note at each onset and trims overlaps. Stack converts every note.')
+      end
+      if settings.overlap_mode=='Melody' then
+        local melody_changed
+        melody_changed,settings.keep_melody=I.Checkbox(c,'Keep melody on top',settings.keep_melody)
+        changed=changed or melody_changed
+      end
+      leading_changed,settings.voice_leading=I.Checkbox(c,'Auto voice leading',settings.voice_leading)
+      if leading_changed then settings.stamp_inversion_fixed=false end
+      local sound_changed=ChordControls.draw(app,settings,{diatonic=settings.follow_scale,
+        hide_type=true,hide_voicing=true,layers=true,auto_inversion=settings.voice_leading})
+      changed=changed or overlap_changed or leading_changed or sound_changed
+    end
+    I.PopItemWidth(c)
+
+    if changed then Settings.save_notes_to_chords(settings) end
+    if dialog.refresh or changed then
+      dialog.refresh=false
+      app.transforms.preview_notes_to_chords(app,settings)
+    end
+    local preview=app.transform_preview
+    local ready=preview and preview.kind=='notes_to_chords' and not preview.invalid
+    if not ready then
+      I.TextWrapped(c,app.scope_notice or app.transform_notice or 'Select notes in an editable MIDI item.')
+    end
+    I.Separator(c)
+    I.BeginDisabled(c,not ready)
+    local apply=I.Button(c,'Apply')
+    I.EndDisabled(c)
+    I.SameLine(c)
+    local cancel=I.Button(c,'Cancel') or I.IsKeyPressed(c,I.Key_Escape)
+    if apply and app.transforms.commit_preview(app) or cancel then
+      if cancel and preview and preview.kind=='notes_to_chords' then app.transforms.cancel_preview(app) end
+      app.notes_to_chords_dialog=nil
+      I.CloseCurrentPopup(c)
+    end
+    Controls.scroll_window(app)
+    I.EndPopup(c)
+  elseif not I.IsPopupOpen(c,title) then
+    if app.transform_preview and app.transform_preview.kind=='notes_to_chords' then app.transforms.cancel_preview(app) end
+    app.notes_to_chords_dialog=nil
+  end
+end
 
 local function main_menu(app)
   local I,c,s=app.ImGui,app.ctx,app.settings
   if Icons.button(app,'main_menu','more','Menu and Setup') then I.OpenPopup(c,'##main_menu') end
   if I.BeginPopup(c,'##main_menu') then
-    I.TextDisabled(c,'ReaRoll 0.7.6-test'); I.Separator(c)
+    I.TextDisabled(c,'ReaRoll 0.7.7-test'); I.Separator(c)
     if I.MenuItem(c,'Quick guide...') then app.help_open=true end
     Workspace.menu(app)
     if I.MenuItem(c,'Mouse tooltips',nil,s.tooltips_enabled~=false)then s.tooltips_enabled=s.tooltips_enabled==false end
@@ -32,6 +249,7 @@ local function main_menu(app)
     changed,s.prevent_overlaps=I.Checkbox(c,'Prevent same-pitch overlaps',s.prevent_overlaps)
     if I.IsItemHovered(c) then I.SetTooltip(c,'When enabled, note edits trim or replace overlapping notes on the same pitch and MIDI channel.\nWhen disabled, overlaps are allowed and neighboring notes keep their timing and length.') end
     changed,s.ghost_enabled=I.Checkbox(c,'Ghost notes',s.ghost_enabled)
+    if I.IsItemHovered(c) then I.SetTooltip(c,'Show notes from other MIDI items as references. Select a track in the MIDI Track List to edit it.') end
     I.Separator(c); I.TextDisabled(c,'MIDI composition and editing'); I.EndPopup(c)
   end
 end
@@ -56,7 +274,7 @@ function M.draw(app)
   slot(nil,8*z);slot();slot() -- Chords and scale.
   slot(nil,8*z);slot(GridControls.width*z) -- Snap and combined grid/rhythm/length control.
   slot(54*z,8*z);slot();slot(75*z) -- Velocity, audition, channel.
-  slot(text_width('Fit'),8*z);slot(text_width('Sel'));slot() -- Navigation.
+  slot(nil,8*z);slot();slot() -- Navigation.
   if s.prevent_overlaps and overlap_count>0 then slot(text_width('Fix overlaps ('..tostring(overlap_count)..')'))end
   slot() -- Glide.
   if overlap_error then slot(text_width('Recover...'))end
@@ -109,14 +327,22 @@ function M.draw(app)
     I.EndPopup(c)
   end
   group_gap()
-  local chord_clicked,chord_hot=Icons.button(app,'mode_chord','chord','Chord tool\nRight-click: chord library',s.mode=='chord')
+  local chord_clicked,chord_hot=Icons.button(app,'mode_chord','chord','Chord Stamp\nRight-click button: settings\nRight-click empty grid: audition',s.mode=='chord')
   if chord_clicked then require('src.midi_mode').tool(app,'chord')end
-  if chord_hot and I.IsMouseClicked(c,I.MouseButton_Right) then Harmony.open(app) end
-  if icon('scale_options','scale','Harmony: key, scale and chord voicings',s.scale_enabled or s.scale_snap) then Harmony.open(app) end
+  if chord_hot and I.IsMouseClicked(c,I.MouseButton_Right) then I.OpenPopup(c,'##stamp_settings') end
+  draw_stamp_popup(app,z)
+  notes_to_chords(app,z)
+  if icon('scale_options','scale','Scale: key, highlighting and pitch snapping',s.scale_enabled or s.scale_snap) then
+    I.OpenPopup(c,'##scale_settings')
+  end
+  if I.BeginPopup(c,'##scale_settings') then
+    scale_controls(app,z)
+    I.EndPopup(c)
+  end
   if icon('scale_rows','scale_rows','Show only notes in the selected scale',s.scale_view_only)then s.scale_view_only=not s.scale_view_only end
   group_gap()
   local snap_mode=U.snap_mode(s); local snap_names={off='Off',absolute='Absolute',relative='Relative'}
-  local snap_icon=snap_mode=='relative' and 'snap_relative' or 'snap_absolute'
+  local snap_icon='snap_'..snap_mode
   local snap_clicked,snap_hot=Icons.button(app,'snap',snap_icon,'Snap: '..snap_names[snap_mode]..'\nClick: cycle Off / Absolute / Relative\nRight-click: Absolute',snap_mode~='off')
   if snap_clicked then snap_mode=snap_mode=='off' and 'absolute' or snap_mode=='absolute' and 'relative' or 'off'; s.snap_mode=snap_mode; s.snap_enabled=snap_mode~='off' end
   if snap_hot and I.IsMouseClicked(c,I.MouseButton_Right) then s.snap_mode='absolute'; s.snap_enabled=true end
@@ -136,10 +362,21 @@ function M.draw(app)
   end
   Controls.number(app,s,'channel',0,1,0,15,'Active drawing/editing channel (0=channel 1)')
   if I.IsItemHovered(c) then I.SetTooltip(c,'Channel for newly drawn notes. Existing notes keep their channels. Open this selector to edit all channels or only the drawing channel.') end
-  group_gap(); if I.SmallButton(c,'Fit##nav') then if app.multi_edit_mode then local state=app.multi_notes;local selected=state.selection;state.selection={};app:fit_selection();state.selection=selected else app:fit_notes()end end
-  if I.IsItemHovered(c) then I.SetTooltip(c,'Fit all notes in time and pitch') end
-  same_line(); I.BeginDisabled(c,Selection.count(app.selection)==0); if I.SmallButton(c,'Sel##nav') then app:fit_selection() end; I.EndDisabled(c)
-  if I.IsItemHovered(c) then I.SetTooltip(c,'Zoom to selected notes') end
+  group_gap()
+  if Icons.button(app,'fit_notes','fit_notes','Fit all notes in time and pitch') then
+    if app.multi_edit_mode then
+      local state=app.multi_notes
+      local selected=state.selection
+      state.selection={}
+      app:fit_selection()
+      state.selection=selected
+    else app:fit_notes() end
+  end
+  same_line()
+  local selection_empty=Selection.count(app.selection)==0
+  I.BeginDisabled(c,selection_empty)
+  if Icons.button(app,'fit_selection','fit_selection','Zoom to selected notes',false,selection_empty) then app:fit_selection() end
+  I.EndDisabled(c)
   same_line()
   local follow_active=s.follow_playback and not app.viewport.follow_suspended
   local follow_icon=not s.follow_playback and 'follow_off' or (app.viewport.follow_suspended and 'follow_suspended' or (s.follow_style=='continuous' and 'follow_continuous' or 'follow_page'))
@@ -202,5 +439,8 @@ function M.draw(app)
   -- Adding wrapped rows here moves the note grid underneath a held gesture.
 end
 
-function M.draw_chord_palette(app) Harmony.draw(app) end
+function M.draw_chord_palette(app)
+  Harmony.draw(app)
+  require('src.ui.progression').draw(app)
+end
 return M

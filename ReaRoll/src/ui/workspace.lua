@@ -25,6 +25,8 @@ function M.menu(app)
   if I.BeginMenu(c,'Workspace') then
     if I.MenuItem(c,'Show incoming MIDI notes',nil,s.input_note_display~=false)then s.input_note_display=s.input_note_display==false end
     if I.IsItemHovered(c)then I.SetTooltip(c,'Highlight live notes from the active track\'s configured MIDI input and channel. Recording is not required; MIDI is not modified.')end
+    if I.MenuItem(c,'Highlight keys during playback',nil,s.playback_key_highlight==true)then s.playback_key_highlight=not s.playback_key_highlight end
+    if I.IsItemHovered(c)then I.SetTooltip(c,'Light up the piano keys for notes under the playhead.')end
     if I.MenuItem(c,'Selected-note pitch curves',nil,s.note_expression_overlay) then s.note_expression_overlay=not s.note_expression_overlay end
     if s.mode=='razor' and app.controller_razor then
       if I.MenuItem(c,'Include controller areas with note razor',nil,app.mixed_razor==true)then app.mixed_razor=not app.mixed_razor end

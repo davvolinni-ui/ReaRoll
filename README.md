@@ -1,6 +1,6 @@
 # ReaRoll
 
-ReaRoll is a MIDI piano roll for REAPER by Davvo. **0.7.6-test** expands note editing, chords, controller editing, glides and MPE while keeping the familiar piano roll and bottom tools. This is a release for user testing.
+ReaRoll is a MIDI piano roll for REAPER by Davvo. **0.7.7-test** adds Progression Builder, expands Chord Stamp and Notes to Chords, and redraws the toolbar icons. This is a release for user testing.
 
 ## Requirements
 
@@ -8,15 +8,32 @@ ReaRoll is a MIDI piano roll for REAPER by Davvo. **0.7.6-test** expands note ed
 - ReaPack
 - ReaImGui 0.10 or newer
 - Optional: js_ReaScriptAPI (install through ReaPack) reads physical modifier keys for wheel actions over ReaRoll on Windows and macOS, whether focused or unfocused. Without it, modifiers use ReaImGui's native key state and may require clicking ReaRoll first.
+- SWS with MIDI source preview is optional. It plays the Progression Builder through the editing track with precise timing.
 
 ## Install or update
 
 1. In REAPER, choose **Extensions > ReaPack > Import repositories**.
 2. Import `https://raw.githubusercontent.com/davvolinni-ui/ReaRoll/main/index.xml`.
-3. Synchronize packages, then install or update **ReaRoll**. If the testing version is not offered, enable pre-releases for this package or select **0.7.6-test** in the package browser.
+3. Synchronize packages, then install or update **ReaRoll**. If the testing version is not offered, enable pre-releases for this package or select **0.7.7-test** in the package browser.
 4. Close an already running ReaRoll instance, then run **ReaRoll - MIDI piano roll** from the Action List. The action file remains `ReaRoll/ReaRoll.lua`.
 
 Existing preferences are retained. The package also installs **ReaRoll - Reset Window** for recovering a hidden or off-screen window.
+
+## If note or chord preview is silent
+
+ReaRoll sends piano-key, note, and chord previews through REAPER's Virtual MIDI Keyboard input. Progression Builder uses SWS MIDI preview through the editing track when available. This plays through the track's FX with precise note timing, including when the track is disarmed.
+
+1. Turn on the speaker button in the ReaRoll toolbar.
+2. On the instrument track, check that it is armed, **Monitor Input** is on, and its MIDI input accepts Virtual MIDI Keyboard events. **All MIDI Inputs** can already receive them.
+3. If preview is still silent, temporarily select **Input: MIDI > Virtual MIDI Keyboard** and try a piano key in ReaRoll. Use all source channels if you preview notes on multiple channels. For monitoring without recording, choose **Record: disable (input monitoring only)**.
+
+## What's new in 0.7.7-test
+
+- Progression Builder adds chord and rhythm presets, live replacements, voice leading, and melody harmonization.
+- Chord Stamp adds scale-aware triads through 13ths, octave shift, chord labels by the cursor, and audition while drawing. Alt/Option + wheel changes the chord type or size. Shift + Alt/Option + wheel cycles inversions.
+- Notes to Chords previews the conversion in the piano roll. Chord type or size, voicing, and octave are up front. More holds strum, octave layers, voice leading, and Melody or Stack overlap handling.
+- The toolbar has redrawn icons, with separate Off, Absolute, and Relative snap states and the redrawn MIDI Track List ghost.
+- Ghost notes are easier to see. The MIDI Track List handles deletion of the active item.
 
 ## What's new in 0.7.6-test
 
@@ -71,7 +88,17 @@ Existing preferences are retained. The package also installs **ReaRoll - Reset W
 ## Getting started
 
 - **Notes:** click empty grid to draw; drag while inserting to set the end. Drag a note body to move it or either edge to resize. Input presets can change these gestures.
-- **Chords:** choose a scale, open the chord palette, and drag a chord into the roll. Drag while placing to choose its duration.
+- **Chord Stamp** opens from a right-click on the Chord button. Set **Key**, **Scale**, and pitch snap in the same menu as the chord controls. These settings are shared with the Scale button. **Audition on change** plays the chord at the last hovered pitch. **Preview length** sets how long menu and wheel auditions ring out. Right-click a type in the picker to hear it, or hold right-click on empty grid space to sustain the preview. Left-click to place or drag in either direction to set the duration.
+- **Notes to Chords:** select your root notes and choose **Notes to Chords** from the Chord Stamp menu. Change the voicing and performance settings to update the preview in the roll, then click **Apply** or **Cancel**.
+- **Progression Builder** puts presets, rhythm, chord replacements, the selected chord, and **All chords** controls on one page. **Classic progressions** labels staples with their Roman-numeral formulas. Use **Enter chords** to type chord names. Rhythm presets and random rhythms keep the chord sequence and total length. Select **Fit project bars** from the rhythm menu to align chord changes to REAPER bars. Generating a variation keeps each existing slot’s duration, strum, and velocity variation. **Lock** keeps the chord itself as well.
+- **Timeline selection** supports Shift-click for a range and Ctrl/Command-click for individual chords. Drag any selected chord to move the group in order. The rhythm stays attached to the timeline slots, and **Auto voice leading** fits the voicings to the new order while preserving each chord's tones and name.
+- **Chord replacements** follow the focused timeline block. Click a card to replace that chord, or drag the card onto any timeline block. Right-click to hear a chord on its own. Alt/Option + right-click on a replacement card auditions it in the loop. Click the card to keep it, or use **End audition** to return to the progression. Hover over a chord to see its voiced bass when it differs from the label.
+- **All chords** controls set extensions, octave layers, voicing, register, play style, and strum while the progression plays. Choose **7th**, **9th**, **11th**, or **13th** to extend compatible chords using the progression’s key and scale. In C major, G becomes G7. **As written** recalls the original chord types. **Strum all chords** applies one direction and spacing across the timeline in **Hold** and **Chop**. Use **Per chord** for individual strum or voicing settings. **Auto voice leading** considers every chord, including the transition from the last chord back to the first. Choose a specific **Inversion** to keep it on that chord.
+- **Strum spacing** shows the time between note attacks in milliseconds at the preview start tempo. Up and down strokes follow the pitch order of the whole voicing, including octave layers. Short strokes tighten the spacing to fit.
+- **Velocity humanize** varies individual velocities, including octave layers and repeated hits. **Per chord** uses each chord’s own amount. **Off** gives every chord zero velocity variation. **Timing humanize** delays individual attacks within each hit. It applies to chords with strum off and keeps the play style and chord durations.
+- **Progression key and scale** can match the key and scale on an audio loop's label. Set **Key** and **Scale** above the timeline. **In key** is the default replacement view and checks every chord tone, including extensions. The scale notes under the timeline highlight the selected or auditioned chord's tones and list any notes outside the scale. **Suggested** can include chromatic chords that lead into a neighbor. Key transposes the draft, and Scale adapts its in-key chords by degree. The piano roll has its own scale and snapping settings.
+- **Sample keys** checks the completed chord draft against major and minor sample labels and the selected tonal scale. It lists the labels that fit all chord tones. For a draft with chromatic tones and no complete fit, it lists the closest labels and the tones outside each scale.
+- **Harmonize selected notes:** select a melody in the piano roll and click **Harmonize selected notes** in the builder. ReaRoll suggests chords around the project’s barlines and loops them with the selected melody. Use the numbered **Harmonization** controls to compare up to four chord options in the same loop. The melody and chord durations stay in place. Turn off **With selected melody** to hear the chords alone, or use **Insert at melody start** to write the draft when you’re ready.
 - **Glide:** enable the glide icon, then overlap successive notes. The overlap sets the transition timing. For independent chord voices, enable MPE in ReaRoll and use an MPE-capable instrument.
 - **MPE:** match the instrument's zone, member-channel count and pitch-bend range. New MPE notes receive channels automatically. The expression icon opens Pitch, Pressure and Timbre editing; right-drag selects curve points. Changing ReaRoll's MPE switch changes its editing mode and does not remove MIDI already written.
 - **Multiple items:** use the overlapping-items icon to choose the editing scope and drawing destination.

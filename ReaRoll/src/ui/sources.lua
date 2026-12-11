@@ -43,6 +43,14 @@ local function select_track(app,track,track_index,take,mods)
   if take then app:focus_take(take) end
 end
 
+local function track_for_take(take)
+  if not take or (reaper.ValidatePtr2 and not reaper.ValidatePtr2(0,take,'MediaItem_Take*')) then return end
+  local item=reaper.GetMediaItemTake_Item(take)
+  if item and (not reaper.ValidatePtr2 or reaper.ValidatePtr2(0,item,'MediaItem*')) then
+    return reaper.GetMediaItemTrack(item)
+  end
+end
+
 local function relevant_take(app,track,midi_items)
   if reaper.CountSelectedMediaItems then
     for i=0,reaper.CountSelectedMediaItems(0)-1 do
@@ -52,8 +60,7 @@ local function relevant_take(app,track,midi_items)
       end
     end
   end
-  local active_item=app.take and reaper.GetMediaItemTake_Item(app.take)
-  if active_item and reaper.GetMediaItemTrack(active_item)==track then return app.take end
+  if track_for_take(app.take)==track then return app.take end
   local cursor=reaper.GetCursorPosition and reaper.GetCursorPosition() or 0; local nearest,nearest_distance
   for _,entry in ipairs(midi_items) do
     local position=reaper.GetMediaItemInfo_Value(entry.item,'D_POSITION'); local ending=position+reaper.GetMediaItemInfo_Value(entry.item,'D_LENGTH')
@@ -87,8 +94,7 @@ function M.draw(app)
   I.TextColored(c,app.theme.header_icon or app.theme.note,'MIDI Track List')
   I.Separator(c)
   app.source_visibility=app.source_visibility or {}
-  local active_item=app.take and reaper.GetMediaItemTake_Item(app.take)
-  local active_track=active_item and reaper.GetMediaItemTrack(active_item)
+  local active_track=track_for_take(app.take)
   local d=I.GetWindowDrawList(c)
   local function active_row(strength)
     local x,y=I.GetCursorScreenPos(c); local width=I.GetContentRegionAvail(c)
