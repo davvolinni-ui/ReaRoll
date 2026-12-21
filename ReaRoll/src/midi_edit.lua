@@ -1,6 +1,24 @@
 -- @noindex
 local Notes=require 'src.note_events'
 local Edit={}; Edit.__index=Edit
+-- Only ordinary note drags can be replayed from geometry alone. Controllers,
+-- notation and linked expression need the complete transaction baseline.
+local function plain_drag(self,a)
+  local app=self.app
+  local kind=app and app.gesture and app.gesture.kind
+  if kind~='move' and kind~='resize' and kind~='draw' then return false end
+  if a.plain_drag==nil then
+    local stream=a.stream
+    a.plain_drag=not (app.settings.mpe_enabled or stream.overlap_config or stream.overlap_error or stream.attribute_error)
+      and #stream.events==2*#stream.notes+(stream.source_end and 1 or 0)
+    if a.plain_drag then
+      for _,event in ipairs(stream.events) do
+        if not event.kind and event~=stream.source_end then a.plain_drag=false;break end
+      end
+    end
+  end
+  return a.plain_drag
+end
 function Edit.new(cache,selection,cc_cache)
   local self=setmetatable({cache=cache,selection=selection,cc_cache=cc_cache,active=nil},Edit)
   cache.edit=self; return self
@@ -73,13 +91,22 @@ local function copy_table(value,seen)
   if type(value)~='table'then return value end
   seen=seen or {};if seen[value]then return seen[value]end
   local out={};seen[value]=out
-  for k,v in pairs(value)do out[copy_table(k,seen)]=copy_table(v,seen)end
+  for k,v in pairs(value) do
+    local key=type(k)=='table' and copy_table(k,seen) or k
+    out[key]=type(v)=='table' and copy_table(v,seen) or v
+  end
   return setmetatable(out,getmetatable(value))
 end
 -- Resize the whole new chord atomically. A temporarily unavailable length
 -- keeps the last valid draft, rather than poisoning and cancelling the insert.
 function Edit:resize_draw(take,indices,ending,starts)
   local a=self.active;if not a or a.take~=take then return false end
+  if #indices==1 and plain_drag(self,a) then
+    local index=indices[1]
+    if not a.notes[index+1] then return false end
+    a.stream:set(index,{s=starts and starts[1],e=ending})
+    return true
+  end
   local snapshot=#indices>1 and copy_table(a.stream)
   local touched=snapshot and copy_table(a.touched)
   local changed,note_changed,failed=a.changed,a.note_changed,a.expression_failed
@@ -120,21 +147,87 @@ function Edit:check_group_source()
   end
   return true
 end
+local function apply_plain_drag(a,changes)
+  if not a.drag_originals then
+    a.drag_originals={}
+    a.group_initial={changed=a.changed,note_changed=a.note_changed,touched=copy_table(a.touched)}
+  end
+  -- Restore only notes affected by the previous frame, including when the
+  -- pointer returns to its origin or a note drops out of the change list.
+  for index,values in pairs(a.drag_originals) do a.stream:set(index,values) end
+  a.changed,a.note_changed=a.group_initial.changed,a.group_initial.note_changed
+  a.touched=copy_table(a.group_initial.touched)
+  for _,change in ipairs(changes) do
+    local index=change.index
+    local n=a.notes[index+1]
+    if not n then a.expression_failed=true;return false end
+    if not a.drag_originals[index] then a.drag_originals[index]={s=n.s,e=n.e,pitch=n.pitch} end
+    if a.stream:set(index,change.values) then
+      a.changed,a.note_changed,a.touched[index]=true,true,true
+    end
+  end
+  return true
+end
+-- A freshly read ordinary controller take has one slot per original
+-- event. Keep those slots in stream order and detach only events edited
+-- this frame. Notation, linked expression and generated streams need the
+-- complete graph copy because they can mutate additional references.
+local function controller_draft(app,a,changes)
+  local base=a.group_baseline
+  if not app or not app.gesture or (app.gesture.kind~='move' and app.gesture.kind~='resize')
+    or app.settings.mpe_enabled or base.dirty or base.overlap_config or base.overlap_error
+    or base.attribute_error or a.group_initial.changed then return end
+  if a.simple_controllers==nil then
+    a.simple_controllers=true
+    for i,event in ipairs(base.events) do
+      local status=(event.msg:byte(1) or 0)>>4
+      if event.order~=i or event.deleted or not (event.kind or status==11 or status==13 or status==14) then
+        a.simple_controllers=false
+        break
+      end
+    end
+  end
+  if not a.simple_controllers then return end
+  local draft=setmetatable({},getmetatable(base))
+  for k,v in pairs(base) do draft[k]=v end
+  draft.notes=table.move(base.notes,1,#base.notes,1,{})
+  draft.events=table.move(base.events,1,#base.events,1,{})
+  for _,change in ipairs(changes) do
+    local i=change.index+1
+    local n=base.notes[i]
+    if not n or #n.notation>0 or base.events[n.on.order]~=n.on or base.events[n.off.order]~=n.off then return end
+    for k,v in pairs(change.values) do
+      if k~='s' and k~='e' and k~='pitch' and n[k]~=v then return end
+    end
+    local copy=copy_table(n)
+    draft.notes[i]=copy
+    draft.events[n.on.order],draft.events[n.off.order]=copy.on,copy.off
+  end
+  return draft
+end
+
 function Edit:set_group(take,changes,reset)
   local a=self.active;if not a or a.take~=take then return false end
+  local draft
   if reset then
     if not self:check_group_source()then return false end
-    if not a.group_baseline then a.group_baseline=copy_table(a.stream);a.group_initial={changed=a.changed,note_changed=a.note_changed,touched=copy_table(a.touched)}end
-    a.stream=copy_table(a.group_baseline);a.stream.dirty=true;a.notes=a.stream.notes
+    if plain_drag(self,a) then return apply_plain_drag(a,changes) end
+    if not a.group_baseline then a.group_baseline=a.stream;a.group_initial={changed=a.changed,note_changed=a.note_changed,touched=copy_table(a.touched)}end
+    draft=controller_draft(self.app,a,changes)
+    a.stream=draft or copy_table(a.group_baseline);a.stream.dirty=true;a.notes=a.stream.notes
     a.changed=a.group_initial.changed;a.note_changed=a.group_initial.note_changed;a.touched=copy_table(a.group_initial.touched)
   end
   a.expression_failed=nil
   local batch={owned={},destinations={},copies={},metadata={},originals={},groups={},domains={}};local E=require 'src.expression';local Links=require 'src.slide_links'
   local linked_references={}
-  if self.app and not self.app.settings.mpe_enabled then for _,n in ipairs(a.notes)do if Links.has(n)then linked_references[#linked_references+1]=n end end end
+  if not draft and self.app and not self.app.settings.mpe_enabled then for _,n in ipairs(a.notes)do if Links.has(n)then linked_references[#linked_references+1]=n end end end
   local lifetime=require('src.voice_lifetime').index(a.stream,self.app and self.app.settings)
-  for _,note in ipairs(a.notes)do batch.originals[note.index]={s=note.s,e=note.e,sounding_end=lifetime(note),chan=note.chan}end
+  local function remember(note)
+    batch.originals[note.index]={s=note.s,e=note.e,sounding_end=lifetime(note),chan=note.chan}
+  end
+  if not draft then for _,note in ipairs(a.notes) do remember(note) end end
   for _,change in ipairs(changes)do local note=a.notes[change.index+1];if not note then a.expression_failed=true;return false end
+    if draft then remember(note) end
     local values=change.values
     local settings=not a.stream.overlap_config and self.app and Links.expression_settings(note,self.app.settings)
     if settings and not a.preserve_source_bounds then
@@ -187,11 +280,20 @@ function Edit:set_group(take,changes,reset)
     end
   end
   -- Ordinary CCs and shared sustain are assigned once, before voices move.
-  local follow,notice=require('src.cc_follow').prepare(a.stream,changes,self.app and self.app.settings,false)
+  local follow,notice=require('src.cc_follow').prepare(a.stream,changes,self.app and self.app.settings,false,lifetime)
   if follow==false then self.app.expression_notice=notice;a.expression_failed=true;return false end
   if follow then
     local ok,message=require('src.cc_follow').bounds(self.app,follow)
     if not ok then self.app.expression_notice=message;a.expression_failed=true;return false end
+    if draft then
+      -- Controller ownership is frozen now. No shape metadata is present
+      -- on this path, and each assigned controller has a single owner.
+      for _,entry in ipairs(follow.events) do
+        local slot=entry.event.order
+        entry.event=copy_table(entry.event)
+        draft.events[slot]=entry.event
+      end
+    end
     batch.cc_follow=follow
     for index,destination in pairs(batch.destinations)do destination.sounding_end=follow.destinations[index].sounding_end end
     require('src.cc_follow').apply(follow)
@@ -257,7 +359,7 @@ local function enforce_note_policy(self,a)
 end
 function Edit:flush(commit)
   local a=self.active; if not a or a.expression_failed or not a.stream.dirty then return end
-  local ok,notice=a.stream:write()
+  local ok,notice,written=a.stream:write()
   if not ok then
     if a.stream.overlap_config or a.stream.overlap_error then
       if self.app then self.app.expression_notice=notice end
@@ -274,13 +376,24 @@ function Edit:flush(commit)
   if a.overlap_preview_notice and self.app and self.app.expression_notice==a.overlap_preview_notice then self.app.expression_notice=nil end
   a.overlap_preview_notice=nil
   a.expected_raw=select(2,reaper.MIDI_GetAllEvts(a.take,''))
+  a.written_raw=written
+  -- A geometry-only edit cannot introduce slide targets or overlap mode.
+  -- Stamp the empty results with the new hash so external edits still refresh.
+  if plain_drag(self,a) and written==a.expected_raw and reaper.MIDI_GetHash then
+    local hashed,hash=reaper.MIDI_GetHash(a.take,false,'')
+    if hashed then
+      self.app.overlap_mode_cache={take=a.take,hash=hash}
+      self.app.slide_target_cache={take=a.take,hash=hash,raw=a.expected_raw,targets={}}
+    end
+  end
 end
 function Edit:finish()
   if not self.active then return end
-  if self.active.group_baseline and not self:check_group_source()then return false end
+  if self.active.group_initial and not self:check_group_source()then return false end
   local a=self.active; if a.expression_failed then self:cancel();return false end; enforce_note_policy(self,a)
   if require('src.slide_links').reset_curve_releases(a.stream,a.touched)then a.changed=true end
   if a.stream.dirty then if self:flush(true)==false then return false end elseif not a.stream.overlap_config then reaper.MIDI_Sort(a.take) end
+  local committed_stream
   if not a.preview and a.changed then
     local ok,final_raw=reaper.MIDI_GetAllEvts(a.take,'')
     assert(ok,'ReaRoll could not capture the completed edit.')
@@ -301,13 +414,19 @@ function Edit:finish()
     end
     reaper.Undo_EndBlock2(0,a.name,committed and -1 or 0); a.undo_open=false
     if not committed then error(err) end
+    -- Only reuse the ordering when the host accepted the exact serialized
+    -- buffer. Otherwise the cache must decode REAPER's final ordering.
+    if a.plain_drag and final_raw==a.written_raw and final_pairs=='' then
+      committed_stream=a.stream
+    end
   end
   self.active=nil
   self.cache:invalidate(); if self.cc_cache then self.cc_cache:invalidate() end; reaper.UpdateArrange()
+  return nil,committed_stream
 end
 function Edit:cancel()
   if not self.active then return false end
-  if self.active.group_baseline and not self:check_group_source()then return false end
+  if self.active.group_initial and not self:check_group_source()then return false end
   local a=self.active
   local valid=not reaper.ValidatePtr2 or reaper.ValidatePtr2(0,a.take,'MediaItem_Take*')
   if valid then

@@ -168,29 +168,59 @@ local function note_rect(v,n,row_h)
   local y=v:y_from_pitch(n.pitch); if not y then return nil end
   return v:x_from_ppq(n.s),y,v:x_from_ppq(n.e),y+row_h
 end
-local function hit_note(v,notes,mx,my,row_h,channel)
+local function hit_note(v,notes,mx,my,row_h,channel,extend_edges)
   if not U.contains(mx,my,v.x,v.y,v.x+v.w,v.y+v.h) then return end
+  local nearby,side,distance=nil,nil,math.huge
   for i=#notes,1,-1 do local n=notes[i]; local x1,y1,x2,y2=note_rect(v,n,row_h)
-    if channel==nil or (n.chan or 0)==channel then
-    if x1 and U.contains(mx,my,x1-3,y1,x2+3,y2) then
-      local zone=math.min(12,math.max(4,(x2-x1)*.3))
-      local left_hot=x1>=v.x and mx<=x1+zone
-      local right_hot=x2<=v.x+v.w and mx>=x2-zone
-      -- Short notes can put both handles under the pointer. Pick the nearest
-      -- edge so their right handle remains usable instead of always losing to
-      -- the left-edge check.
-      if left_hot and right_hot then return n,math.abs(mx-x1)<math.abs(mx-x2) and 'left' or 'right' end
-      if left_hot then return n,'left' end
-      if right_hot then return n,'right' end
-      return n,nil
-    end
+    if x1 and my>=y1 and my<y2 and (channel==nil or (n.chan or 0)==channel) then
+      if mx>=x1 and mx<x2 then
+        local zone=math.min(8,row_h*.4,(x2-x1)*.24)
+        if x1>=v.x and mx<=x1+zone then return n,'left' end
+        if x2<=v.x+v.w and mx>=x2-zone then return n,'right' end
+        return n,nil
+      end
+      -- Grow short handles into empty space only. A direct hit always wins.
+      local gap=mx<x1 and x1-mx or mx-x2
+      local width=x2-x1
+      local margin=width<12 and 3 or 1
+      if extend_edges then margin=math.max(margin,math.min(7,9-width*.4)) end
+      if gap<distance and gap<=margin and x2>=v.x and x1<=v.x+v.w then
+        nearby,side,distance=n,mx<x1 and 'left' or 'right',gap
+      end
     end
   end
+  -- Give narrow notes an outward grip without taking space from the body.
+  -- The rest of the margin still allows drawing away from the note.
+  local grip=false
+  if nearby and extend_edges then
+    local width=v:x_from_ppq(nearby.e)-v:x_from_ppq(nearby.s)
+    grip=distance<=U.clamp(6-width*.25,0,3) and width<24
+  end
+  return nearby,side,nearby~=nil,grip
 end
-local function hit_note_inside(inside_item,v,notes,mx,my,row_h,channel)
-  -- Keep hit_note's second return value. Routing this through an and/or
-  -- expression collapses Lua's multiple returns and silently loses the edge.
-  if inside_item then return hit_note(v,notes,mx,my,row_h,channel) end
+local function hit_note_inside(inside_item,v,notes,mx,my,row_h,channel,extend_edges,selection)
+  if not inside_item then return end
+  local hit,edge,outside,grip=hit_note(v,notes,mx,my,row_h,channel,extend_edges)
+  -- Selection breaks ties only on the pixel containing the shared boundary.
+  -- One pixel to either side always targets the note under the pointer.
+  if selection and edge and not outside then
+    local seam=edge=='left' and hit.s or hit.e
+    for i=#notes,1,-1 do
+      local other=notes[i]
+      local boundary=edge=='left' and other.e or other.s
+      if other~=hit and other.pitch==hit.pitch and other.chan==hit.chan and boundary==seam
+        and other.source==hit.source then
+        if v:x_from_ppq(hit.e)-v:x_from_ppq(hit.s)<24 and v:x_from_ppq(other.e)-v:x_from_ppq(other.s)<24
+          and math.floor(mx+.5)==math.floor(v:x_from_ppq(seam)+.5)
+          and (other.source_selected or Selection.has(selection,other.id))
+          and not (hit.source_selected or Selection.has(selection,hit.id)) then
+          return other,edge=='left' and 'right' or 'left',false,false,true
+        end
+        return hit,edge,false,false,true
+      end
+    end
+  end
+  return hit,edge,outside,grip
 end
 local function selected_or_one(app,n)
   if not Selection.has(app.selection,n.id) then Selection.set_only(app.selection,n.id) end
@@ -318,12 +348,7 @@ local function apply_glue(app,g)
   app.edit:finish(); app.cache:rebuild(); reselect(app,wanted)
 end
 reselect=function(app,wanted)
-  Selection.clear(app.selection); local used={}
-  for _,w in ipairs(wanted) do
-    local best,bestd
-    for _,n in ipairs(app.cache.notes) do if not used[n] and n.pitch==w.pitch and n.vel==w.vel and (w.chan==nil or n.chan==w.chan) then local d=math.abs(n.s-w.s)+math.abs(n.e-w.e); if not bestd or d<bestd then best,bestd=n,d end end end
-    if best then used[best]=true; Selection.add(app.selection,best.id) end
-  end
+  Selection.restore(app.selection,app.cache.notes,wanted)
 end
 
 local function stamp_voice(note,channel,q)
@@ -564,7 +589,27 @@ end
 local function lane_graph_fill(color,background)
   return (color&0xFFFFFF00)|(color_luminance(background)>=145 and 0x58 or 0x38)
 end
-local function overlapping_channels(notes,target)
+-- Build from the current frame only. A drag can change pitch in place.
+local function stack_rows(notes)
+  local first=notes[1] and (notes[1].chan or 0)
+  for _,note in ipairs(notes) do
+    if (note.chan or 0)~=first then
+      local rows={}
+      for _,n in ipairs(notes) do
+        local row=rows[n.pitch] or {}
+        row[#row+1]=n
+        rows[n.pitch]=row
+      end
+      return rows
+    end
+  end
+  return false
+end
+
+local no_channels={}
+local function overlapping_channels(notes,target,rows)
+  if rows==false then return no_channels end
+  if rows then notes=rows[target.pitch] or no_channels end
   local seen,out={},{}
   for _,n in ipairs(notes) do
     local channel=n.chan or 0
@@ -573,7 +618,7 @@ local function overlapping_channels(notes,target)
   table.sort(out); return out
 end
 
-local function draw_notes(app,d,v,notes,hover,play_ppq)
+local function draw_notes(app,d,v,notes,hover,play_ppq,edge)
   local I,T,s=app.ImGui,app.theme,app.settings
   local active_track=Take.track(app.take)
   local track_col=U.track_color(active_track,T.note)
@@ -582,6 +627,7 @@ local function draw_notes(app,d,v,notes,hover,play_ppq)
   -- notes never obscure the layer the tools will affect.
   for _,n in ipairs(notes) do if (n.chan or 0)~=(s.channel or 0) then ordered[#ordered+1]=n end end
   for _,n in ipairs(notes) do if (n.chan or 0)==(s.channel or 0) then ordered[#ordered+1]=n end end
+  local rows=stack_rows(notes)
   for _,n in ipairs(ordered) do
     local x1,y1,x2,y2=live_note_rect(app,v,n,s.row_height)
     local sel=n.source_selected or Selection.has(app.selection,n.id)
@@ -632,11 +678,18 @@ local function draw_notes(app,d,v,notes,hover,play_ppq)
       local body_luminance=color_luminance(col)
       I.DrawList_AddRect(d,left,top,right,bottom,T.note_border,3,I.DrawFlags_None,1)
       I.DrawList_AddLine(d,left+2,top+1,right-3,top+1,T.note_highlight,1)
-      I.DrawList_AddLine(d,left+3,top+2,left+3,bottom-2,sel and T.selected_edge or T.resize,1.5)
-      I.DrawList_AddLine(d,right-3,top+2,right-3,bottom-2,sel and T.selected_edge or T.resize,1.5)
+      local grip=hover==n and edge
+      if app.gesture and app.gesture.kind=='resize' and sel then grip=app.gesture.edge end
+      if app.gesture and app.gesture.kind=='draw' and app.gesture.note==n then
+        grip=app.gesture.draw_side or (n.s<app.gesture.start and 'left' or 'right')
+      end
+      if grip then
+        local x=grip=='left' and left or right
+        I.DrawList_AddLine(d,x,top+1,x,bottom-1,T.selected_edge,2.5)
+      end
       if sel then I.DrawList_AddRect(d,left-1,top-1,right+1,bottom+1,T.selected_edge,3,I.DrawFlags_None,2) end
       if active then
-        local stacked=overlapping_channels(notes,n); local marker_x=left+3
+        local stacked=overlapping_channels(notes,n,rows); local marker_x=left+3
         for _,channel in ipairs(stacked) do
           local marker_right=math.min(right-2,marker_x+5); if marker_right>marker_x then I.DrawList_AddRectFilled(d,marker_x,bottom-3,marker_right,bottom,T.channel_colors[channel+1] or T.note,1) end
           marker_x=marker_x+7
@@ -653,18 +706,44 @@ local function draw_notes(app,d,v,notes,hover,play_ppq)
   end
 end
 
+local function draw_resize_target(app,d,v,n,edge)
+  local I=app.ImGui
+  local x1,y1,x2,y2=note_rect(v,n,app.settings.row_height)
+  if not x1 then return end
+  local left,right=math.max(v.x,x1),math.min(v.x+v.w,x2)
+  local top,bottom=y1+1,y2-2
+  local ink,light=0x10151DFF,0xFFFFFFFF
+  -- Draw above the selection border, including when the other note is selected.
+  I.DrawList_AddRect(d,left,top,right,bottom,ink,2,I.DrawFlags_None,3)
+  I.DrawList_AddRect(d,left,top,right,bottom,light,2,I.DrawFlags_None,1.5)
+  local inset=math.min(2,(right-left)*.25)
+  local x=edge=='left' and left+inset or right-inset
+  I.DrawList_AddLine(d,x,top+1,x,bottom-1,light,2.5)
+  -- A marker outside the row stays visible when the cursor covers a tiny note.
+  local center=(left+right)*.5
+  local above=top-v.y>=10
+  local dir=above and -1 or 1
+  local tip=(above and top or bottom)+dir*2
+  I.DrawList_AddTriangleFilled(d,center-6,tip+dir*7,center+6,tip+dir*7,center,tip-dir,ink)
+  I.DrawList_AddTriangleFilled(d,center-4,tip+dir*6,center+4,tip+dir*6,center,tip+dir,light)
+end
+
 local function draw_ghost_notes(app,d,v)
   if app.multi_edit_mode or not app.settings.ghost_enabled then return end
   local I,T,s=app.ImGui,app.theme,app.settings
-  for _,n in ipairs(app.ghost:get(app.take,s.ghost_mode,app.gesture~=nil,app.source_visibility,app.source_revision)) do
-    if n.e_qn>=s.start_qn and n.s_qn<=s.start_qn+s.visible_qn and v:is_pitch_visible(n.pitch) then
-      local x1,x2=v:x_from_qn(n.s_qn),v:x_from_qn(n.e_qn)
-      local y1=v:y_from_pitch(n.pitch)
-      local inset=math.min(2,(x2-x1)*.25)
-      local background=note_row_background(app,n.pitch)
-      local color=contrast_color(n.color or T.note,background,96)
-      I.DrawList_AddRectFilled(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0x58),2)
-      I.DrawList_AddRect(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0xEA),2,I.DrawFlags_None,1.25)
+  local ghosts=app.ghost:get(app.take,s.ghost_mode,app.gesture~=nil,app.source_visibility,app.source_revision)
+  for first,last in U.note_ranges(app.ghost,ghosts,s.start_qn,s.start_qn+s.visible_qn,'s_qn','e_qn') do
+    for i=first,last do
+      local n=ghosts[i]
+      if n.e_qn>=s.start_qn and n.s_qn<=s.start_qn+s.visible_qn and v:is_pitch_visible(n.pitch) then
+        local x1,x2=v:x_from_qn(n.s_qn),v:x_from_qn(n.e_qn)
+        local y1=v:y_from_pitch(n.pitch)
+        local inset=math.min(2,(x2-x1)*.25)
+        local background=note_row_background(app,n.pitch)
+        local color=contrast_color(n.color or T.note,background,96)
+        I.DrawList_AddRectFilled(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0x58),2)
+        I.DrawList_AddRect(d,x1+inset,y1+2,x2-inset,y1+s.row_height-3,with_alpha(color,0xEA),2,I.DrawFlags_None,1.25)
+      end
     end
   end
 end
@@ -707,18 +786,41 @@ local function draw_stamp_cursor_name(app,d,v,mx,my,name,details)
   I.DrawList_AddText(d,x+pad_x,y+pad_y,T.text,text)
 end
 
-local function draw_placement_preview(app,d,v,mx,my,hover)
+local function draw_position(s,raw,unsnapped)
+  if unsnapped then return raw end
+  if s.mode=='smart' and Mouse.value(s,'empty')=='Draw' and U.snap_mode(s)=='absolute' then
+    -- A click anywhere in the grid cell owns that cell, even at the item end.
+    return math.floor(raw/s.grid_qn+1e-9)*s.grid_qn,true
+  end
+  return U.snap_time(s,raw)
+end
+
+local function beside_note(take,neighbor,edge,q,ending)
+  if not neighbor then return q,ending end
+  if edge=='right' then
+    local first=reaper.MIDI_GetProjQNFromPPQPos(take,neighbor.e)
+    return math.max(first,q),ending
+  end
+  local last=reaper.MIDI_GetProjQNFromPPQPos(take,neighbor.s)
+  return q,math.min(last,ending)
+end
+
+local function draw_placement_preview(app,d,v,mx,my,hover,neighbor,edge)
   local I,T,s=app.ImGui,app.theme,app.settings
   local length=Grid.note_length(s)
   if app.gesture or hover or s.mode=='razor' or s.mode=='slice' or s.mode=='glue' or mx<v.x or mx>v.x+v.w or my<v.y or my>v.y+v.h then return end
   if s.mode=='chord' and not I.IsWindowHovered(app.ctx) then return end
-  local raw_q=v:qn_from_x(mx); local alt=I.IsKeyDown(app.ctx,I.Mod_Alt); local q=alt and raw_q or U.snap_time(s,raw_q)
+  local raw_q=v:qn_from_x(mx)
+  local unsnapped=Mouse.is(s,'unsnap',U.mods(I,app.ctx))
+  local q=draw_position(s,raw_q,unsnapped)
   local first,last=app.item_start_qn,app.item_end_qn
   if s.mode=='chord' then first,last=stamp_bounds(app) end
   q=math.max(first,q)
   if q>=last then return end
   local hover_pitch=v:pitch_from_y(my)
   local ending=math.min(q+length,last)
+  q,ending=beside_note(app.take,neighbor,edge,q,ending)
+  if ending<=q then return end
   local notes,pitches,root
   if s.mode=='chord' then
     app.stamp_last_hover={pitch=hover_pitch,qn=q}
@@ -1168,22 +1270,37 @@ local function velocity_handle(v,n,top,height)
   return v:x_from_ppq(n.s),top+height-(n.vel/127)*(height-8)-3
 end
 
-local function velocity_cap(v,n,notes,channel)
-  local x=v:x_from_ppq(n.s); local next_x=math.huge
-  for _,other in ipairs(notes) do
-    if other~=n and (other.chan or 0)==channel and other.s>n.s then next_x=math.min(next_x,v:x_from_ppq(other.s)) end
+-- Never sort the visible list itself. Its order breaks ties during picking.
+local function velocity_onsets(notes,channel)
+  local starts={}
+  for _,n in ipairs(notes) do
+    if (n.chan or 0)==channel then starts[#starts+1]=n.s end
   end
+  table.sort(starts)
+  return starts
+end
+
+local function velocity_cap(v,n,starts)
+  local x=v:x_from_ppq(n.s)
+  -- Upper bound skips every voice at the same onset, including chords.
+  local lo,hi=1,#starts+1
+  while lo<hi do
+    local mid=(lo+hi)//2
+    if starts[mid]<=n.s then lo=mid+1 else hi=mid end
+  end
+  local next_x=starts[lo] and v:x_from_ppq(starts[lo]) or math.huge
   -- Keep the cap useful in sparse passages, but stop before the next onset so
   -- it cannot masquerade as note duration or cover the following handle.
   local length=next_x<math.huge and U.clamp(next_x-x-4,8,38) or 28
   return x,x+length
 end
 
-local function pick_velocity_handle(app,v,notes,mx,my,top,height)
+local function pick_velocity_handle(app,v,notes,mx,my,top,height,starts)
+  starts=starts or velocity_onsets(notes,app.settings.channel or 0)
   local closest,best_score,best_distance
   for _,n in ipairs(notes) do
     if (not n.source or not n.source.readonly)and(app.settings.edit_all_channels~=false or (n.chan or 0)==(app.settings.channel or 0)) then
-    local x,y=velocity_handle(v,n,top,height); local _,cap_right=velocity_cap(v,n,notes,app.settings.channel or 0)
+    local x,y=velocity_handle(v,n,top,height); local _,cap_right=velocity_cap(v,n,starts)
     local nearest_x=U.clamp(mx,x,cap_right); local dx,dy=nearest_x-mx,y-my; local distance=dx*dx+dy*dy
     -- If handles are geometrically identical, the selected note is the user's
     -- strongest available indication of intent.
@@ -1194,7 +1311,7 @@ local function pick_velocity_handle(app,v,notes,mx,my,top,height)
   return closest,best_distance or math.huge
 end
 
-local function begin_gesture(app,take,v,notes,hit,edge,mx,my,mods,double_click)
+local function begin_gesture(app,take,v,notes,hit,edge,mx,my,mods,double_click,neighbor)
   local s=app.settings
   -- Selection modifiers take priority over every drawing tool.
   if hit and Mouse.is(s,'clone',mods) and not (mods.ctrl and mods.shift) then
@@ -1237,10 +1354,9 @@ local function begin_gesture(app,take,v,notes,hit,edge,mx,my,mods,double_click)
     end
     return
   elseif hit then
-    selected_or_one(app,hit)
     do
       local chosen=selected_or_one(app,hit); app.edit:begin(edge and 'ReaRoll: resize notes' or 'ReaRoll: move notes',take)
-      app.gesture={kind=edge and 'resize' or 'move',edge=edge,mx=mx,my=my,anchor_qn=v:qn_from_x(mx),anchor_pitch=v:pitch_from_y(my),items=snapshot(chosen),last_dx=nil,last_dp=nil,audition_pitch=hit.pitch,audition_velocity=hit.vel,audition_channel=hit.chan,last_audition_pitch=hit.pitch}
+      app.gesture={kind=edge and 'resize' or 'move',edge=edge,mx=mx,my=my,anchor_qn=v:qn_from_x(mx),anchor_pitch=v:pitch_from_y(my),anchor_start=hit.s,items=snapshot(chosen),last_dx=0,last_dp=0,audition_pitch=hit.pitch,audition_velocity=hit.vel,audition_channel=hit.chan,last_audition_pitch=hit.pitch}
       if s.inherit_length and not s.length_follow_grid then s.length_qn=(hit.e-hit.s)/v.ppq_per_qn; s.velocity=hit.vel end
       app.audition:play(hit.pitch,hit.vel,hit.chan)
     end
@@ -1275,12 +1391,33 @@ local function begin_gesture(app,take,v,notes,hit,edge,mx,my,mods,double_click)
     for _,n in ipairs(app.cache:get(true)) do local nq=U.snap(reaper.MIDI_GetProjQNFromPPQPos(take,n.s),s.grid_qn); occupied[string.format('%.6f:%d:%d',nq,n.pitch,n.chan or 0)]=true end
     app.edit:begin('ReaRoll: paint notes',take); app.gesture={kind='paint',anchor_pitch=v:pitch_from_y(my),last_q=nil,last_pitch=nil,visited={},occupied=occupied}; Selection.clear(app.selection)
   else
-    local length=Grid.note_length(s); local raw_q=v:qn_from_x(mx); local q=mods.alt and raw_q or U.snap_time(s,raw_q); q=math.max(app.item_start_qn,q); local p=v:pitch_from_y(my); if s.scale_snap then p=require('src.harmony_regions').snap(app,q,p) end
+    local length=Grid.note_length(s)
+    local raw_q=v:qn_from_x(mx)
+    local q,cell=draw_position(s,raw_q,mods.alt)
+    local cell_end=cell and q+s.grid_qn
+    q=math.max(app.item_start_qn,q)
+    local end_qn
+    q,end_qn=beside_note(take,neighbor,edge,q,math.min(app.item_end_qn,q+length))
+    if end_qn<=q then return end
+    local p=v:pitch_from_y(my)
+    if s.scale_snap then p=require('src.harmony_regions').snap(app,q,p) end
     if q>=app.item_end_qn then return end
-    local index=app.edit:note_count(take); app.edit:begin('ReaRoll: draw note',take); local start=reaper.MIDI_GetPPQPosFromProjQN(take,q); local ending=reaper.MIDI_GetPPQPosFromProjQN(take,math.min(app.item_end_qn,q+length)); local inserted,allocated_index,allocated_channel=app.edit:insert_draw(take,start,ending,p,s.velocity,s.channel,true); if not inserted then app.edit:cancel();return end;index=allocated_index
+    local start=reaper.MIDI_GetPPQPosFromProjQN(take,q)
+    local ending=reaper.MIDI_GetPPQPosFromProjQN(take,end_qn)
+    if math.floor(ending+.5)<=math.floor(start+.5) then return end
+    app.edit:begin('ReaRoll: draw note',take)
+    local inserted,index,allocated_channel=app.edit:insert_draw(take,start,ending,p,s.velocity,s.channel,true)
+    if not inserted then app.edit:cancel();return end
     local n={id='new:'..tostring(index),index=index,s=start,e=ending,pitch=p,vel=s.velocity,chan=allocated_channel,muted=false}
     app.cache.notes[#app.cache.notes+1]=n; Selection.set_only(app.selection,n.id)
-    app.gesture={kind='draw',mx=mx,note=n,index=index,start=start,last_e=ending,pitch=p,items={{note=n,index=index,s=start,e=ending,pitch=p,vel=s.velocity}}}; app.audition:play(p,s.velocity,allocated_channel)
+    app.gesture={kind='draw',mx=mx,note=n,index=index,start=start,last_e=ending,pitch=p,cell_end=cell_end,items={{note=n,index=index,s=start,e=ending,pitch=p,vel=s.velocity}}}
+    if neighbor then
+      app.gesture.draw_side=edge
+      if edge=='left' then
+        app.gesture.fixed_end=cell_end and math.min(neighbor.s,reaper.MIDI_GetPPQPosFromProjQN(take,cell_end)) or start
+      end
+    end
+    app.audition:play(p,s.velocity,allocated_channel)
   end
 end
 
@@ -1353,8 +1490,19 @@ local function update_gesture(app,take,v,mx,my,mods)
     end
     if last~=g.last or target~=g.target then local ok,notice=require('src.slide_draw').preview(app,g,last,target);app.expression_notice=notice end
   elseif g.kind=='move' or g.kind=='expression_copy' then
+    if g.mx then
+      g.horizontal=g.horizontal or math.abs(mx-g.mx)>=3
+      g.vertical=g.vertical or math.abs(my-g.my)>=3
+      if not g.horizontal and not g.vertical then return end
+    end
     local raw=v:qn_from_x(mx)-g.anchor_qn; local mode=(mods.alt and 'off' or U.snap_mode(s)); local dx_qn=raw
-    if mode=='relative' then dx_qn=U.snap(raw,s.grid_qn) elseif mode=='absolute' then local first_qn=reaper.MIDI_GetProjQNFromPPQPos(take,g.items[1].s); dx_qn=U.snap(first_qn+raw,s.grid_qn)-first_qn end
+    if g.mx and not g.horizontal then dx_qn=0
+    elseif mode=='relative' then dx_qn=U.snap(raw,s.grid_qn)
+    elseif mode=='absolute' then
+      local anchor=reaper.MIDI_GetProjQNFromPPQPos(take,g.anchor_start or g.items[1].s)
+      dx_qn=U.snap(anchor+raw,s.grid_qn)-anchor
+    end
+    if g.my and not g.vertical then my=g.my end
     local dx=dx_qn*v.ppq_per_qn; local dp=v:pitch_from_y(my)-g.anchor_pitch
     local scale_steps=(s.scale_view_only or v.mapped) and v.fold_index and v.fold_index[v:pitch_from_y(my)] and v.fold_index[g.anchor_pitch]
     if scale_steps then dp=v.fold_index[v:pitch_from_y(my)]-v.fold_index[g.anchor_pitch]
@@ -1367,7 +1515,7 @@ local function update_gesture(app,take,v,mx,my,mods)
     local item_s=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_start_qn); local min_s,max_e=math.huge,-math.huge
     for _,a in ipairs(g.items) do min_s=math.min(min_s,a.s); max_e=math.max(max_e,a.e) end
     local item_e=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_end_qn)
-    dx=U.clamp(dx,item_s-min_s,item_e-max_e)
+    dx=math.floor(U.clamp(dx,item_s-min_s,item_e-max_e)+.5)
     if dx~=g.last_dx or dp~=g.last_dp then
       if g.kind=='expression_copy' then
         local ok,notice=require('src.note_clone').preview(app,g,dx,moved_pitch);app.expression_notice=notice
@@ -1382,16 +1530,43 @@ local function update_gesture(app,take,v,mx,my,mods)
       g.last_dx,g.last_dp=dx,dp
     end
   elseif g.kind=='resize' then
-    local raw=v:qn_from_x(mx)-g.anchor_qn; local mode=(mods.alt and 'off' or U.snap_mode(s)); local dx=raw*v.ppq_per_qn
+    if g.mx and not g.dragged and math.abs(mx-g.mx)<3 then return end
+    g.dragged=true
+    local raw=v:qn_from_x(mx)-g.anchor_qn
+    local mode=mods.alt and 'off' or U.snap_mode(s)
     local item_s=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_start_qn)
-    if dx~=g.last_dx then local changes={};for _,a in ipairs(g.items) do
-      local minimum=(mode~='off' and s.grid_qn*v.ppq_per_qn or 1)
-      if g.edge=='left' then local original=reaper.MIDI_GetProjQNFromPPQPos(take,a.s); local target=mode=='off' and original+raw or mode=='relative' and original+U.snap(raw,s.grid_qn) or U.snap(original+raw,s.grid_qn); local start=math.max(item_s,math.min(a.e-minimum,reaper.MIDI_GetPPQPosFromProjQN(take,target))); changes[#changes+1]={index=a.index,values={s=start}}
-      else local original=reaper.MIDI_GetProjQNFromPPQPos(take,a.e); local target=mode=='off' and original+raw or mode=='relative' and original+U.snap(raw,s.grid_qn) or U.snap(original+raw,s.grid_qn); local ending=math.min(reaper.MIDI_GetPPQPosFromProjQN(take,app.item_end_qn),math.max(a.s+minimum,reaper.MIDI_GetPPQPosFromProjQN(take,target))); changes[#changes+1]={index=a.index,values={e=ending}} end
+    local item_e=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_end_qn)
+    local grid_ticks=mode~='off' and s.grid_qn*v.ppq_per_qn or 1
+    local left=g.edge=='left'
+    local edge_key=left and 's' or 'e'
+    local delta=mode=='relative' and U.snap(raw,s.grid_qn) or raw
+    local changes,changed={},false
+    for i,a in ipairs(g.items) do
+      local minimum=math.min(grid_ticks,a.e-a.s)
+      local original=reaper.MIDI_GetProjQNFromPPQPos(take,a[edge_key])
+      local target=original+delta
+      if mode=='absolute' then target=U.snap(target,s.grid_qn) end
+      if g.mx and math.abs(mx-g.mx)<3 then
+        target=original
+      elseif mode~='off' and v.px_per_qn then
+        -- Keep the last snapped edge through tiny reversals at a midpoint.
+        local previous=a.snap_target
+        local margin=math.min(2/v.px_per_qn,s.grid_qn*.12)
+        if previous and a.snap_mode==mode and math.abs(original+raw-previous)<s.grid_qn*.5+margin then
+          target=previous
+        end
+      end
+      a.snap_target,a.snap_mode=target,mode
+      local tick=reaper.MIDI_GetPPQPosFromProjQN(take,target)
+      if left then tick=math.max(item_s,math.min(a.e-minimum,tick))
+      else tick=math.min(item_e,math.max(a.s+minimum,tick)) end
+      tick=math.floor(tick+.5)
+      changes[i]={index=a.index,values={[edge_key]=tick}}
+      changed=changed or tick~=a.note[edge_key]
     end
-      if not app.edit:set_group(take,changes,true)then return end
-      for _,change in ipairs(changes)do for _,a in ipairs(g.items)do if a.index==change.index then a.note.s=change.values.s or a.s;a.note.e=change.values.e or a.e end end end
-      g.last_dx=dx end
+    if changed and app.edit:set_group(take,changes,true) then
+      for i,a in ipairs(g.items) do a.note[edge_key]=changes[i].values[edge_key] end
+    end
   elseif g.kind=='stretch' then
     local target_qn=v:qn_from_x(mx); if not mods.alt then target_qn=U.snap_time(s,target_qn,reaper.MIDI_GetProjQNFromPPQPos(take,g.max_e)) end
     local target=U.clamp(reaper.MIDI_GetPPQPosFromProjQN(take,target_qn),g.min_s+1,reaper.MIDI_GetPPQPosFromProjQN(take,app.item_end_qn)); local span=math.max(1,g.max_e-g.min_s); local factor=(target-g.min_s)/span
@@ -1402,7 +1577,9 @@ local function update_gesture(app,take,v,mx,my,mods)
       g.last_factor=factor
     end
   elseif g.kind=='draw' or g.kind=='chord_draw' then
-    if not g.dragged and math.abs(mx-g.mx)<4 then return end
+    local at_press=math.abs(mx-g.mx)<4
+    if not g.dragged and at_press then return end
+    g.initial_end=g.initial_end or g.last_e
     g.dragged=true
     local function ppq(qn) return reaper.MIDI_GetPPQPosFromProjQN(take,qn) end
     local raw_q=v:qn_from_x(mx)
@@ -1412,11 +1589,31 @@ local function update_gesture(app,take,v,mx,my,mods)
     local spread=(g.latest or g.start)-g.start
     local first,last=ppq(app.item_start_qn),ppq(app.item_end_qn)
     local start,ending=g.start,g.start
-    if (q<anchor or q==anchor and mx<g.mx) and first+spread+1<=g.start then
+    if g.draw_side=='left' and mx<g.mx and not at_press and g.fixed_end>=first+1 then
+      -- Keep the near edge fixed even if the pointer reverses across the neighbor.
+      ending=g.fixed_end
+      if g.cell_end and not mods.alt and U.snap_mode(s)=='absolute' then
+        local margin=math.min(2/(v.px_per_qn or math.huge),s.grid_qn*.12)
+        q=math.floor((raw_q+margin)/s.grid_qn)*s.grid_qn
+      end
+      start=math.max(first,math.min(ppq(q),g.start,ending-1))
+    elseif at_press or g.draw_side=='left' or (g.draw_side=='right' and mx<g.mx) then
+      ending=g.initial_end
+    elseif g.cell_end and not mods.alt and U.snap_mode(s)=='absolute' then
+      local step=s.grid_qn
+      local margin=math.min(2/(v.px_per_qn or math.huge),step*.12)
+      if raw_q<anchor-margin then
+        start=math.max(first,ppq(math.floor((raw_q+margin)/step)*step))
+        ending=math.min(last,ppq(g.cell_end))
+      else
+        ending=math.min(last,ppq(math.max(g.cell_end,math.ceil((raw_q-margin)/step)*step)))
+      end
+    elseif (q<anchor or q==anchor and mx<g.mx) and first+spread+1<=g.start then
       start=math.max(first,math.min(ppq(math.min(q,anchor-minimum)),g.start-spread-1))
     else
       ending=math.min(last,math.max(ppq(math.max(q,anchor+minimum)),g.start+spread+1))
     end
+    start,ending=math.floor(start+.5),math.floor(ending+.5)
     if start~=(g.last_s or g.start) or ending~=g.last_e then
       local indices,starts={},{}
       for i,note in ipairs(g.items) do
@@ -1651,10 +1848,64 @@ local function finish_gesture(app,notes)
   else
     local wanted={}
     if g.items then for _,a in ipairs(g.items) do wanted[#wanted+1]={s=a.note.s,e=a.note.e,pitch=a.note.pitch,vel=a.note.vel,chan=a.note.chan} end end
-    app.edit:finish(); app.cache:rebuild(); reselect(app,wanted)
+    local _,committed=app.edit:finish()
+    app.cache:rebuild(committed)
+    reselect(app,wanted)
   end
   if not g.stamp_voices or app.audition.voices==g.stamp_voices then app.audition:stop() end
   app.gesture=nil
+end
+
+-- Sample an existing drag before culling and drawing, including the last
+-- pointer movement between the previous frame and mouse-up.
+local function track_note_drag(app,v,mx,my)
+  local g,I,c=app.gesture,app.ImGui,app.ctx
+  if g and g.kind=='edge_pending' then
+    local released=I.IsMouseReleased(c,I.MouseButton_Left)
+    local dx=mx-g.mx
+    local dragged=math.abs(dx)>=4
+    if g.take~=app.take or Shortcuts.pressed(app,'cancel',U.mods(I,c)) or
+       (not released and not I.IsMouseDown(c,I.MouseButton_Left)) then
+      app.gesture=nil
+      return
+    end
+    if not dragged and not released then return g end
+    app.gesture=nil
+    local notes=app.cache:get(false)
+    if notes[g.hit.index+1]~=g.hit then return end
+    -- Decide once from the initial direction, then keep the gesture until release.
+    local inward=g.edge=='right' and dx<0 or g.edge=='left' and dx>0
+    if dragged and (g.grip or inward) then
+      begin_gesture(app,g.take,v,notes,g.hit,g.edge,g.mx,g.my,g.mods,false)
+    else
+      begin_gesture(app,g.take,v,notes,nil,g.edge,g.mx,g.my,g.mods,false,g.hit)
+    end
+    g=app.gesture
+  end
+  if app.multi_edit_mode or not g or
+    (g.kind~='move' and g.kind~='resize' and g.kind~='draw' and g.kind~='chord_draw') then return end
+  local down=I.IsMouseDown(c,I.MouseButton_Left)
+  if down and auto_scroll(app,v,mx,my) then
+    v:set_geometry(v.x,v.y,v.w,v.h,app.take,app.item_start_qn,app.item_end_qn)
+  end
+  if down or (I.IsMouseReleased(c,I.MouseButton_Left) and (mx~=g.last_x or my~=g.last_y)) then
+    update_gesture(app,app.take,v,mx,my,U.mods(I,c))
+    g.last_x,g.last_y=mx,my
+  end
+  return g
+end
+
+local function fold_inputs(app,source_notes,item_ppq0,item_ppq1)
+  -- Keep the cache poll before drag tracking even with folding disabled.
+  local notes=app.cache:get(app.gesture~=nil)
+  if source_notes then return source_notes end
+  local out={}
+  if app.settings.fold_enabled or app.settings.scale_view_only then
+    for _,n in ipairs(notes) do
+      if n.e>=item_ppq0 and n.s<=item_ppq1 then out[#out+1]=n end
+    end
+  end
+  return out
 end
 
 function C.draw(app)
@@ -1701,9 +1952,7 @@ function C.draw(app)
   local item_ppq0=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_start_qn)
   local item_ppq1=reaper.MIDI_GetPPQPosFromProjQN(take,app.item_end_qn)
   local source_notes=app.multi_edit_mode and Sources.notes(app)or nil
-  local fold_notes={}
-  for _,n in ipairs(app.cache:get(app.gesture~=nil)) do if n.e>=item_ppq0 and n.s<=item_ppq1 then fold_notes[#fold_notes+1]=n end end
-  if source_notes then fold_notes=source_notes end
+  local fold_notes=fold_inputs(app,source_notes,item_ppq0,item_ppq1)
   if s.fold_enabled and app.key_colors and next(app.key_colors) then
     fold_notes={table.unpack(fold_notes)}; for pitch in pairs(app.key_colors) do fold_notes[#fold_notes+1]={pitch=pitch} end
   end
@@ -1711,18 +1960,28 @@ function C.draw(app)
   v:set_fold(fold_notes,require('src.instrument_map').layout(app.instrument_map,s.channel or 0),app.harmony_regions and app.harmony_regions.enabled and app.harmony_regions.regions or nil)
   app.scale_hidden_count=0
   if s.scale_view_only then for _,n in ipairs(fold_notes)do if not v.fold_index[n.pitch]then app.scale_hidden_count=app.scale_hidden_count+1 end end end
-  local notes={}
-  for _,n in ipairs(app.cache:visible(v.ppq0,v.ppq1,v.fold and 0 or s.low_pitch,v.fold and 127 or v:high_pitch(),app.gesture~=nil)) do
-    if n.e>=item_ppq0 and n.s<=item_ppq1 then notes[#notes+1]=n end
-  end
-  if source_notes then
-    notes={};for _,n in ipairs(source_notes)do if n.e>=v.ppq0 and n.s<=v.ppq1 and v:is_pitch_visible(n.pitch)then notes[#notes+1]=n end end
-  end
   local mx,my=I.GetMousePos(c)
+  local tracked=track_note_drag(app,v,mx,my)
+  local notes={}
+  if source_notes then
+    for _,n in ipairs(source_notes)do if n.e>=v.ppq0 and n.s<=v.ppq1 and v:is_pitch_visible(n.pitch)then notes[#notes+1]=n end end
+  else
+    for _,n in ipairs(app.cache:visible(v.ppq0,v.ppq1,v.fold and 0 or s.low_pitch,v.fold and 127 or v:high_pitch(),app.gesture~=nil)) do
+      if n.e>=item_ppq0 and n.s<=item_ppq1 then notes[#notes+1]=n end
+    end
+  end
   local phrase_popup_open=LaneTools.any_popup_open(app)
   local interaction_channel;if s.edit_all_channels==false and not(s.mpe_pitch_edit and s.mpe_enabled)and s.mode~='select' and s.mode~='slice' then interaction_channel=s.channel or 0 end
   local inside_item=app.multi_edit_mode or mx>=v:x_from_qn(app.item_start_qn) and mx<=v:x_from_qn(app.item_end_qn)
-  local hover,edge=hit_note_inside(inside_item,v,notes,mx,my,s.row_height,interaction_channel)
+  local extend_edges=s.mode=='smart' and not I.IsMouseDown(c,I.MouseButton_Right)
+    and (not app.multi_edit_mode or not I.IsMouseDoubleClicked(c,I.MouseButton_Left))
+  local pointer_mods=U.mods(I,c)
+  local plain_edit=extend_edges and not Mouse.is(s,'select',pointer_mods) and not Mouse.is(s,'clone',pointer_mods)
+  local seam_selection=plain_edit and not I.IsMouseDoubleClicked(c,I.MouseButton_Left) and app.selection
+  local hover,edge,outside,grip,seam=hit_note_inside(inside_item,v,notes,mx,my,s.row_height,interaction_channel,extend_edges,seam_selection)
+  local adjacent=outside and not app.multi_edit_mode and plain_edit and Mouse.value(s,'empty')=='Draw'
+  if tracked then hover,edge=nil,nil end
+  local resize_edge=(not adjacent or grip) and edge
   if not phrase_popup_open then stamp_wheel(app,v,mx,my,hover) end
   local glue_hover=nil
   if s.mode=='glue' then local best=math.huge; for _,boundary in ipairs(glue_boundaries(notes,edit_channel(s))) do local bx,by=v:x_from_ppq(boundary.ppq),v:y_from_pitch(boundary.pitch); local distance=by and math.sqrt((mx-bx)^2+(my-(by+s.row_height*.5))^2) or math.huge; if distance<=10 and distance<best then glue_hover,best=boundary,distance end end end
@@ -1758,12 +2017,14 @@ function C.draw(app)
   local note_play_ppq=s.note_playback_animation~=false and play_ppq or nil
   draw_ghost_notes(app,d,v)
   local stamp_name,stamp_details
-  if not phrase_popup_open and not s.mpe_pitch_edit then stamp_name,stamp_details=draw_placement_preview(app,d,v,mx,my,hover) end
+  if not phrase_popup_open and not s.mpe_pitch_edit then
+    stamp_name,stamp_details=draw_placement_preview(app,d,v,mx,my,not adjacent and hover,adjacent and hover,edge)
+  end
   local active_left=app.multi_edit_mode and gx or U.clamp(v:x_from_qn(app.item_start_qn),gx,gx+v.w); local active_right=app.multi_edit_mode and gx+v.w or U.clamp(v:x_from_qn(app.item_end_qn),gx,gx+v.w)
   local stretch_hot=false
   if active_right>active_left then
     I.DrawList_PushClipRect(d,active_left,gy,active_right,gy+grid_h,true)
-    draw_notes(app,d,v,notes,hover,note_play_ppq)
+    draw_notes(app,d,v,notes,hover,note_play_ppq,resize_edge)
     if app.multi_edit_mode then require('src.ui.multi_slides').draw(app,d,v)
     elseif not require('src.ui.expression_direct').grid_visible(app)then require('src.ui.note_expression').draw(app,d,v,notes)end
     require('src.ui.expression_direct').grid_draw(app,d,v)
@@ -1934,10 +2195,18 @@ function C.draw(app)
   if not app.multi_edit_mode and not s.mpe_pitch_edit and require('src.ui.slide_targets').interact(app,v,hovered,mx,my,mods)then hovered=false end
   if not phrase_popup_open and require('src.ui.razor').grid(app,v,d,hovered,mx,my) then hovered=false end
   if hovered and (I.IsMouseClicked(c,I.MouseButton_Left) or I.IsMouseClicked(c,I.MouseButton_Right)) then app.controller_selection_active=false end
-  if (hovered and edge) or (app.gesture and app.gesture.kind=='resize') then I.SetMouseCursor(c,I.MouseCursor_ResizeEW)
+  if (hovered and resize_edge) or (app.gesture and (app.gesture.kind=='resize' or app.gesture.grip)) then I.SetMouseCursor(c,I.MouseCursor_ResizeEW)
+  elseif app.gesture and app.gesture.kind=='move' then I.SetMouseCursor(c,I.MouseCursor_ResizeAll or I.MouseCursor_Hand)
   elseif hovered and s.mode=='glue' then I.SetMouseCursor(c,I.MouseCursor_Hand) end
   if hovered and hover and not app.gesture then
-    if edge then I.SetTooltip(c,'Drag to resize / '..Mouse.value(s,'unsnap')..': unsnapped resize')
+    if seam and not stretch_hot then
+      I.DrawList_PushClipRect(d,v.x,v.y,v.x+v.w,v.y+v.h,true)
+      draw_resize_target(app,d,v,hover,edge)
+      I.DrawList_PopClipRect(d)
+      I.SetTooltip(c,edge=='right' and 'Resize the left note' or 'Resize the right note')
+    elseif adjacent and grip then I.SetTooltip(c,'Drag to resize / Click to add a note')
+    elseif adjacent then I.SetTooltip(c,'Click or drag away to draw / Drag toward the note to resize')
+    elseif edge then I.SetTooltip(c,'Drag to resize / '..Mouse.value(s,'unsnap')..': unsnapped resize')
     elseif s.mode=='smart' or s.mode=='paint' or s.mode=='chord' then I.SetTooltip(c,'Drag: move | '..Mouse.value(s,'clone')..'-drag: clone | '..Mouse.value(s,'select')..': select | '..Mouse.value(s,'unsnap')..': bypass snap | Right-click: '..Mouse.value(s,'right_note')) end
   end
   wheel_navigation(app,v,mx,my,hover,navigation_hovered)
@@ -1975,17 +2244,24 @@ function C.draw(app)
     if not Selection.has(app.selection,hover.id) then Selection.set_only(app.selection,hover.id) end; I.OpenPopup(c,'##note_context')
   elseif hovered and I.IsMouseClicked(c,I.MouseButton_Right) and hover then
     app.edit:begin('ReaRoll: erase notes',take); app.edit:delete_indices(take,{hover.index}); app.gesture={kind='erase',last_id=hover.id}; Selection.clear(app.selection); app.cache:rebuild()
-  elseif hovered and I.IsMouseDoubleClicked(c,I.MouseButton_Left) and hover and not app.gesture then
+  elseif hovered and I.IsMouseDoubleClicked(c,I.MouseButton_Left) and hover and not adjacent and not app.gesture then
     if Mouse.value(s,'double_note')=='Erase' then
       app.edit:begin('ReaRoll: delete note',take); app.edit:delete_indices(take,{hover.index}); app.edit:finish(); Selection.clear(app.selection); app.cache:rebuild()
     else
       if not Selection.has(app.selection,hover.id) then Selection.set_only(app.selection,hover.id) end; app.property_velocity=hover.vel; app.property_channel=hover.chan+1; app.property_muted=hover.muted; I.OpenPopup(c,'##note_properties')
     end
   elseif hovered and I.IsMouseClicked(c,I.MouseButton_Left) and not app.gesture then
-    if stretch_hot then begin_stretch(app,take,v,mx) else begin_gesture(app,take,v,notes,hover,edge,mx,my,mods,I.IsMouseDoubleClicked(c,I.MouseButton_Left)) end
+    if stretch_hot then begin_stretch(app,take,v,mx)
+    elseif adjacent then
+      if I.IsMouseReleased(c,I.MouseButton_Left) then
+        begin_gesture(app,take,v,notes,nil,edge,mx,my,mods,false,hover)
+      else
+        app.gesture={kind='edge_pending',take=take,hit=hover,edge=edge,grip=grip,mx=mx,my=my,mods=mods}
+      end
+    else begin_gesture(app,take,v,notes,hover,edge,mx,my,mods,I.IsMouseDoubleClicked(c,I.MouseButton_Left)) end
   end
   local gesture_button=app.gesture and app.gesture.button or I.MouseButton_Left
-  if app.gesture and I.IsMouseDown(c,gesture_button) then
+  if app.gesture and app.gesture~=tracked and I.IsMouseDown(c,gesture_button) then
     if auto_scroll(app,v,mx,my) then v:set_geometry(gx,gy,v.w,grid_h,take,app.item_start_qn,app.item_end_qn) end
   end
   if app.gesture and app.gesture.kind=='erase' and I.IsMouseDown(c,I.MouseButton_Right) then
@@ -1996,7 +2272,8 @@ function C.draw(app)
     local current=hit_note(v,app.cache:visible(v.ppq0,v.ppq1,v.fold and 0 or s.low_pitch,v.fold and 127 or v:high_pitch(),true),mx,my,s.row_height,edit_channel(s))
     if current and not app.gesture.visited[current.id] then app.edit:set_muted(take,current.index,app.gesture.target); current.muted=app.gesture.target; app.gesture.visited[current.id]=true end
   elseif app.gesture and app.gesture.kind=='mute' and I.IsMouseReleased(c,I.MouseButton_Left) then app.edit:finish(); app.cache:rebuild(); app.gesture=nil end
-  if app.gesture and app.gesture.kind~='pan' and I.IsMouseDown(c,gesture_button) then update_gesture(app,take,v,mx,my,mods)
+  if app.gesture and app.gesture~=tracked and app.gesture.kind~='pan' and I.IsMouseDown(c,gesture_button) then
+    update_gesture(app,take,v,mx,my,mods)
   elseif app.gesture and app.gesture.kind~='pan' and I.IsMouseReleased(c,gesture_button) then finish_gesture(app,notes) end
   end
   note_context(app)
@@ -2092,8 +2369,9 @@ function C.draw(app)
   draw_lane_meter_lines(app,d,v,vy,lane_h)
   local lane=lane_definition(s)
   draw_lane_title_right(app,d,vy+5,(not s.lane_stack_enabled or lane_row.id==ControllerLanes.identity(focused_target,s.cc_number)) and ('Editing: '..lane.label) or lane.label,gx+8,gx+v.w-4)
+  local starts=not (lane.cc or lane.pitch or lane.status) and velocity_onsets(notes,s.channel or 0)
   local velocity_hover,velocity_distance
-  if not (lane.cc or lane.pitch or lane.status) and U.contains(mx,my,gx,vy,gx+v.w,vy+lane_h) then velocity_hover,velocity_distance=pick_velocity_handle(app,v,notes,mx,my,vy,lane_h) end
+  if not (lane.cc or lane.pitch or lane.status) and U.contains(mx,my,gx,vy,gx+v.w,vy+lane_h) then velocity_hover,velocity_distance=pick_velocity_handle(app,v,notes,mx,my,vy,lane_h,starts) end
   I.DrawList_PushClipRect(d,gx,vy,gx+v.w,vy+lane_h,true)
   if lane.cc or lane.pitch or lane.status then draw_cc_events(app,d,v,vy,lane_h,lane)
   else
@@ -2103,7 +2381,7 @@ function C.draw(app)
       local selected=Selection.has(app.selection,n.id); local col=velocity_color
       if bx>=gx and bx<=gx+v.w then
         I.DrawList_AddLine(d,bx,vy+lane_h-2,bx,top,col,2)
-        local _,cap_right=velocity_cap(v,n,notes,s.channel or 0); cap_right=math.min(cap_right,gx+v.w)
+        local _,cap_right=velocity_cap(v,n,starts); cap_right=math.min(cap_right,gx+v.w)
         I.DrawList_AddLine(d,bx,top,cap_right,top,col,n==velocity_hover and velocity_distance<=225 and 1.5 or 1)
         local hot=n==velocity_hover and velocity_distance<=225; local radius=hot and 6 or (selected and 4.5 or 3.5)
         I.DrawList_AddCircleFilled(d,bx,top,radius,col)
@@ -2201,7 +2479,7 @@ function C.draw(app)
   elseif app.multi_edit_mode then
     Sources.velocity(app,v,notes,velocity_hover,velocity_distance,lane_hovered,mx,my,vy,lane_h,mods)
   elseif s.mode~='razor' and I.IsItemHovered(c) and I.IsMouseClicked(c,I.MouseButton_Left) and not app.gesture then
-    local closest,dist=pick_velocity_handle(app,v,notes,mx,my,vy,lane_h)
+    local closest,dist=pick_velocity_handle(app,v,notes,mx,my,vy,lane_h,starts)
     if closest and dist<=225 and not mods.shift then
       if not Selection.has(app.selection,closest.id) then Selection.set_only(app.selection,closest.id) end
       local chosen=Selection.list(app.selection,app.cache:get(true)); app.edit:begin('ReaRoll: edit velocity',take)

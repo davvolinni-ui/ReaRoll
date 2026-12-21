@@ -230,7 +230,7 @@ local function main_menu(app)
   local I,c,s=app.ImGui,app.ctx,app.settings
   if Icons.button(app,'main_menu','more','Menu and Setup') then I.OpenPopup(c,'##main_menu') end
   if I.BeginPopup(c,'##main_menu') then
-    I.TextDisabled(c,'ReaRoll 0.7.7-test'); I.Separator(c)
+    I.TextDisabled(c,'ReaRoll 0.7.8-test'); I.Separator(c)
     if I.MenuItem(c,'Quick guide...') then app.help_open=true end
     Workspace.menu(app)
     if I.MenuItem(c,'Mouse tooltips',nil,s.tooltips_enabled~=false)then s.tooltips_enabled=s.tooltips_enabled==false end

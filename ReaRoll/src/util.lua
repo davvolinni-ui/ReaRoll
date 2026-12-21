@@ -60,4 +60,36 @@ function M.wheel_mods(ImGui,ctx)
   return {ctrl=(physical&4)~=0,shift=(physical&8)~=0,alt=(physical&16)~=0}
 end
 
+-- Keep source order (including unsorted takes and interleaved ghost items).
+-- A block can be skipped only when even its longest note misses the window.
+local block_size=64
+function M.note_ranges(owner,notes,first,last,start_key,end_key)
+  local bounds=owner.time_bounds
+  if not bounds or bounds.notes~=notes or bounds.count~=#notes then
+    bounds={notes=notes,count=#notes}
+    for i=1,#notes,block_size do
+      local low,high=math.huge,-math.huge
+      for j=i,math.min(i+block_size-1,#notes) do
+        local n=notes[j]
+        if n[start_key]<low then low=n[start_key] end
+        if n[end_key]>high then high=n[end_key] end
+      end
+      bounds[#bounds+1]=low
+      bounds[#bounds+1]=high
+    end
+    owner.time_bounds=bounds
+  end
+  local i=1
+  return function()
+    while i<=#bounds do
+      local k=i
+      i=i+2
+      if bounds[k]<=last and bounds[k+1]>=first then
+        local from=1+((k-1)//2)*block_size
+        return from,math.min(from+block_size-1,#notes)
+      end
+    end
+  end
+end
+
 return M

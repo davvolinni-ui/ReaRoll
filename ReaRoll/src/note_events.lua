@@ -23,7 +23,7 @@ local function kind(msg)
   if status==9 then return 'on' end
 end
 local function key(event)
-  return (event.msg:byte(1)&15)..':'..event.msg:byte(2)..':'..(event.flags&3)
+  return ((event.msg:byte(1)&15)<<10) | (event.msg:byte(2)<<2) | (event.flags&3)
 end
 local function event_priority(event)
   if event.original_ppq==event.ppq then return 1 end
@@ -38,6 +38,9 @@ local function ordered(a,b)
   return a.order<b.order
 end
 local function copy_note(n)
+  if n.notation and #n.notation==0 and not n.glide_setup and not n.glide_channels then
+    return {articulation_label='',index=n.index,s=n.s,e=n.e,chan=n.chan,pitch=n.pitch,vel=n.vel,muted=n.muted,selected=n.selected}
+  end
   local names={};for _,value in pairs(require('src.note_articulations').get(n))do names[#names+1]=value.entry.name end;table.sort(names)
   return {glide_setup=require('src.glide_setup').read(n),glide_channels=require('src.glide_connections').get(n),articulation_label=table.concat(names,', '),index=n.index,s=n.s,e=n.e,chan=n.chan,pitch=n.pitch,vel=n.vel,muted=n.muted,selected=n.selected}
 end
@@ -63,8 +66,10 @@ function Notes.read(take,snapshot)
   if logical then raw=logical end
   local self=setmetatable({take=take,events={},notes={},dirty=false,original_raw=physical,overlap_config=overlap_config,overlap_error=overlap_error},Notes)
   local position,pos=0,1
+  local sorted=true
   while pos<=#raw do
     local offset,flags,msg,next_pos=string.unpack('i4Bs4',raw,pos)
+    if offset<0 and pos>1 then sorted=false end
     position=position+offset; pos=next_pos
     self.events[#self.events+1]={ppq=position,original_ppq=position,flags=flags,msg=msg,kind=kind(msg),order=#self.events+1}
   end
@@ -82,17 +87,25 @@ function Notes.read(take,snapshot)
       if event.flags==0 and event.msg==string.char(176,123,0)then self.source_end=event;break end
     end
   end
-  local chronological={}; for _,event in ipairs(self.events) do chronological[#chronological+1]=event end
-  table.sort(chronological,ordered)
-  local note_events={}; for _,event in ipairs(chronological) do if event.kind then note_events[#note_events+1]=event end end
+  -- Freshly read events retain their original same-tick order. Only an
+  -- unsorted take needs a second list for chronological note pairing.
+  local chronological=self.events
+  if not sorted then
+    chronological={}
+    for i,event in ipairs(self.events) do chronological[i]=event end
+    table.sort(chronological,ordered)
+  end
+
   -- MIDI contains no per-note IDs. Persist ambiguous pairs with the take,
   -- without adding MIDI messages or changing channels. A notes-only hash
   -- invalidates this metadata after external note edits, but not CC edits.
-  local pairs_by_on
+  local pairs_by_on,note_events
   local saved_hash,encoded=Notes.get_pairing_state(take):match('^1 ([^\n]+)\n(.*)$')
   if saved_hash then
     local hashed,hash=reaper.MIDI_GetHash(take,true,'')
     if hashed and hash==saved_hash then
+      note_events={}
+      for _,event in ipairs(chronological) do if event.kind then note_events[#note_events+1]=event end end
       pairs_by_on={}
       for on_index,off_index in encoded:gmatch('(%d+):(%d+)') do pairs_by_on[tonumber(on_index)]=tonumber(off_index) end
     end
@@ -118,10 +131,13 @@ function Notes.read(take,snapshot)
     self.notes[#self.notes+1]={index=#self.notes,s=on.ppq,e=off.ppq,chan=on.msg:byte(1)&15,pitch=on.msg:byte(2),vel=on.msg:byte(3),selected=(on.flags&1)~=0,muted=(on.flags&2)~=0,on=on,off=off,notation={}}
   end end
   -- Keep REAPER's notation attached when its note moves or changes pitch.
-  local at_start={}
-  for _,n in ipairs(self.notes) do at_start[n.s..':'..n.chan..':'..n.pitch]=n end
+  local at_start
   for _,event in ipairs(self.events) do
-    if event.msg:sub(1,2)==string.char(0xFF,0x0F)or event.msg:sub(1,2)==string.char(0xFF,0x01)then
+    if event.msg:byte(1)==255 and (event.msg:byte(2)==15 or event.msg:byte(2)==1) then
+      if not at_start then
+        at_start={}
+        for _,n in ipairs(self.notes) do at_start[n.s..':'..n.chan..':'..n.pitch]=n end
+      end
       local chan,pitch=event.msg:match('^..NOTE (%d+) (%d+) ')
       if not chan and event.msg:sub(1,2)==string.char(255,1)then chan,pitch=event.msg:match('^..REAROLL_SLIDE (%d+) (%d+) ')end
       if not chan then chan,pitch=event.msg:match('^..REAROLL_ATTR (%d+) (%d+) ')end
@@ -200,10 +216,33 @@ function Notes:write()
   local generated,notice=require('src.note_articulations').render_events(self)
   if not generated then return false,notice end
   for _,event in ipairs(generated)do events[#events+1]=event end
-  table.sort(events,function(a,b)
+  local function before(a,b)
     if a.ppq==b.ppq and(a==self.source_end)~=(b==self.source_end)then return b==self.source_end end
     return ordered(a,b)
-  end)
+  end
+  -- A moved note or appended pair often leaves just two sorted runs.
+  -- Keep the original list intact for the host's usual sort on ties.
+  local split
+  for i=2,#events do
+    if not before(events[i-1],events[i]) then
+      if split then table.sort(events,before);split=nil;break end
+      split=i
+    end
+  end
+  if split then
+    local merged,left,right={},1,split
+    while left<split and right<=#events do
+      local a,b=events[left],events[right]
+      if before(a,b) then merged[#merged+1]=a;left=left+1
+      elseif before(b,a) then merged[#merged+1]=b;right=right+1
+      else merged=nil;table.sort(events,before);break end
+    end
+    if merged then
+      table.move(events,left,split-1,#merged+1,merged)
+      table.move(events,right,#events,#merged+1,merged)
+      events=merged
+    end
+  end
   local chunks,position={},0
   for _,event in ipairs(events) do
     local offset=event.ppq-position
@@ -226,21 +265,33 @@ function Notes:write()
   -- Release any native DisableSort before writing our already sorted buffer.
   reaper.MIDI_Sort(self.take)
   if not reaper.MIDI_SetAllEvts(self.take,raw) then return false end
-  local note_events={}; for _,event in ipairs(events) do if event.kind then note_events[#note_events+1]=event end end
-  local indices={}; for i,event in ipairs(note_events) do indices[event]=i end
-  local pairings={}; for _,n in ipairs(self.notes) do pairings[indices[n.on]]=indices[n.off] end
   local state=''
   if self:overlap_count()>0 then
+    local note_events={}; for _,event in ipairs(events) do if event.kind then note_events[#note_events+1]=event end end
+    local indices={}; for i,event in ipairs(note_events) do indices[event]=i end
+    local pairings={}; for _,n in ipairs(self.notes) do pairings[indices[n.on]]=indices[n.off] end
     local hashed,hash=reaper.MIDI_GetHash(self.take,true,''); if not hashed then return false end
     local encoded={}
     for i,event in ipairs(note_events) do if pairings[i] then encoded[#encoded+1]=i..':'..pairings[i] end end
     state='1 '..hash..'\n'..table.concat(encoded,' ')
   end
   if not Notes.set_pairing_state(self.take,state) then return false end
-  self.dirty=false; return true
+  self.dirty=false; return true,nil,raw
 end
 
 function Notes:overlap_count()
+  -- A chronological note list needs only the furthest end per voice.
+  -- Fall back when a move or an insertion changed the original order.
+  local ends,count,previous={},0,-math.huge
+  for i,n in ipairs(self.notes) do
+    if n.s<previous or (n.s==previous and i>1 and n.index<self.notes[i-1].index) then break end
+    previous=n.s
+    local k=n.chan*256+n.pitch
+    local ending=ends[k]
+    if ending and n.s<ending then count=count+1 end
+    if not ending or n.e>ending then ends[k]=n.e end
+    if i==#self.notes then return count end
+  end
   local groups,count={},0
   for _,n in ipairs(self.notes) do local k=n.chan..':'..n.pitch; groups[k]=groups[k] or {}; groups[k][#groups[k]+1]=n end
   for _,group in pairs(groups) do

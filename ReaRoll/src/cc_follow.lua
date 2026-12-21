@@ -18,14 +18,50 @@ end
 local function translated(note,target)
   return target and target.e-target.s==note.e-note.s and(target.s~=note.s or target.chan~=note.chan)
 end
-function M.prepare(stream,changes,settings,copy)
+-- Sort references only. The original stream position decides ownership
+-- when multiple eligible voices cover the same controller.
+local function add_span(rows,channel,note,order,ending)
+  local row=rows[channel] or {}
+  rows[channel]=row
+  row[#row+1]={note=note,order=order,ending=ending}
+end
+local function index_rows(rows)
+  for _,row in pairs(rows) do
+    table.sort(row,function(a,b)return a.note.s<b.note.s end)
+    local latest=-math.huge
+    for _,span in ipairs(row) do
+      latest=math.max(latest,span.ending)
+      span.latest=latest
+    end
+  end
+end
+local function last_started(row,tick)
+  local lo,hi=1,#row
+  while lo<=hi do
+    local mid=(lo+hi)//2
+    if row[mid].note.s<=tick then lo=mid+1 else hi=mid-1 end
+  end
+  return hi
+end
+local function owner(row,event,settings)
+  local best
+  for i=last_started(row,event.ppq),1,-1 do
+    local span=row[i]
+    if span.latest<=event.ppq then break end
+    if span.ending>event.ppq and (not best or span.order<best.order)
+      and not managed(event,span.note,settings) then best=span end
+  end
+  return best and best.note
+end
+
+function M.prepare(stream,changes,settings,copy,baseline_life)
   if not(settings and settings.cc_follows_notes==true)then return nil end
   local plan={events={},voices={},destinations={},copy=copy,stream=stream,order_base=#stream.events+1}
   local selected={}
   for _,change in ipairs(changes)do local note=stream.notes[change.index+1];if note then
     local v=change.values or {};plan.destinations[note.index]={s=math.floor((v.s or note.s)+.5),e=math.floor((v.e or note.e)+.5),chan=v.chan or note.chan};selected[note.index]=true
   end end
-  local life=require('src.voice_lifetime').index(stream,settings)
+  local life=baseline_life or require('src.voice_lifetime').index(stream,settings)
   local master=settings.mpe_enabled and(settings.mpe_zone=='upper'and 15 or 0)or nil
   local cycles,held={},{}
   for _,event in ipairs(stream.events)do if not event.deleted and #event.msg>=3 and event.msg:byte(1)>>4==11 then
@@ -38,46 +74,74 @@ function M.prepare(stream,changes,settings,copy)
     elseif held[ch]then local cycle=held[ch];held[ch]=nil;cycle.last=event.ppq;cycle.events[#cycle.events+1]=event;cycles[#cycles+1]=cycle end
     end
   end end
-  local assignments={}
+  local assignments,owners,pedals={},{},{}
+  local pedal_channels={}
+  for _,cycle in ipairs(cycles) do pedal_channels[cycle.channel]=true end
+  for order,note in ipairs(stream.notes) do
+    local dest=plan.destinations[note.index]
+    if dest and (copy or translated(note,dest)) and dest.e-dest.s==note.e-note.s then
+      add_span(owners,note.chan,note,order,note.e)
+    end
+    -- Sustain ownership includes unselected voices and their sounding tails.
+    if pedal_channels[note.chan] then add_span(pedals,note.chan,note,order,life(note)) end
+    if master and master~=note.chan and pedal_channels[master] then
+      add_span(pedals,master,note,order,life(note))
+    end
+  end
+  index_rows(owners)
+  index_rows(pedals)
   for _,cycle in ipairs(cycles)do
     local delta,channel,complete,affected=nil,nil,true,false
-    for _,note in ipairs(stream.notes)do if(note.chan==cycle.channel or cycle.channel==master)and note.s<cycle.last and life(note)>cycle.first then
-      affected=true;local target=plan.destinations[note.index]
-      if not target or not(copy or translated(note,target))or target.e-target.s~=note.e-note.s then complete=false;break end
-      local shift=target.s-note.s;local ch=cycle.channel==master and master or target.chan
-      if delta and(delta~=shift or channel~=ch)then complete=false;break end
-      delta,channel=shift,ch
-    end end
+    local row=pedals[cycle.channel] or {}
+    for i=last_started(row,cycle.last),1,-1 do
+      local span=row[i]
+      if span.latest<=cycle.first then break end
+      local note=span.note
+      if note.s<cycle.last and span.ending>cycle.first then
+        affected=true;local target=plan.destinations[note.index]
+        if not target or not(copy or translated(note,target))or target.e-target.s~=note.e-note.s then complete=false;break end
+        local shift=target.s-note.s;local ch=cycle.channel==master and master or target.chan
+        if delta and(delta~=shift or channel~=ch)then complete=false;break end
+        delta,channel=shift,ch
+      end
+    end
     if affected and complete and(copy or delta~=0 or channel~=cycle.channel)then
       for _,event in ipairs(cycle.events)do assignments[event]={ppq=event.ppq+delta,chan=channel}end
     end
   end
   for i,event in ipairs(stream.events)do if controller(event)then
     local target=assignments[event];local ch=event.msg:byte(1)&15;local pedal=event.msg:byte(1)>>4==11 and event.msg:byte(2)==64
-    if not pedal then
-      for _,note in ipairs(stream.notes)do local destination=plan.destinations[note.index]
-        if destination and(copy or translated(note,destination))and destination.e-destination.s==note.e-note.s and ch==note.chan and event.ppq>=note.s and event.ppq<note.e and not managed(event,note,settings)then
-          target={ppq=event.ppq+destination.s-note.s,chan=destination.chan};break
-        end
+    if not pedal and owners[ch] then
+      local note=owner(owners[ch],event,settings)
+      if note then
+        local destination=plan.destinations[note.index]
+        target={ppq=event.ppq+destination.s-note.s,chan=destination.chan}
       end
     end
     if target then
       plan.events[#plan.events+1]={event=event,ppq=target.ppq,chan=target.chan,shape=shape(stream.events[i+1])and stream.events[i+1].ppq==event.ppq and stream.events[i+1]or nil}
     end
   end end
-  -- Evaluate the resulting sounding lifetimes on a detached view. This also
-  -- covers moving a single MPE note while its shared pedal remains stationary.
-  local view={notes={},events={}}
-  for _,note in ipairs(stream.notes)do local n=clone(note);local destination=plan.destinations[note.index]
-    if not copy and destination then n.s,n.e,n.chan=destination.s,destination.e,destination.chan end
-    view.notes[#view.notes+1]=n
+  -- Only reassigned pedal events change the lifetime timeline. The
+  -- lifetime index reads events alone, so no detached note copies are needed.
+  local ending=life
+  if next(assignments) then
+    local view={events={}}
+    local function moved(event,target)
+      local e=clone(event)
+      e.order=plan.order_base+event.order
+      e.ppq=target.ppq
+      e.msg=string.char((e.msg:byte(1)&240)|target.chan)..e.msg:sub(2)
+      return e
+    end
+    for i,event in ipairs(stream.events) do
+      view.events[i]=not copy and assignments[event] and moved(event,assignments[event]) or event
+    end
+    if copy then
+      for event,target in pairs(assignments) do view.events[#view.events+1]=moved(event,target) end
+    end
+    ending=require('src.voice_lifetime').index(view,settings)
   end
-  for _,event in ipairs(stream.events)do
-    if not copy and assignments[event]then local e=clone(event);e.order=plan.order_base+event.order;e.ppq=assignments[event].ppq;e.msg=string.char((e.msg:byte(1)&240)|assignments[event].chan)..e.msg:sub(2);view.events[#view.events+1]=e
-    else view.events[#view.events+1]=event end
-  end
-  if copy then for event,target in pairs(assignments)do local e=clone(event);e.order=plan.order_base+event.order;e.ppq=target.ppq;e.msg=string.char((e.msg:byte(1)&240)|target.chan)..e.msg:sub(2);view.events[#view.events+1]=e end end
-  local ending=require('src.voice_lifetime').index(view,settings)
   for _,note in ipairs(stream.notes)do local destination=plan.destinations[note.index];if destination then
     local n=clone(note);n.s,n.e,n.chan=destination.s,destination.e,destination.chan
     if copy or destination.s~=note.s or destination.e~=note.e or destination.chan~=note.chan then n.off=clone(note.off);n.off.order=plan.order_base+note.off.order end

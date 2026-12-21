@@ -1,15 +1,13 @@
 -- @description ReaRoll - MIDI piano roll
--- @version 0.7.7-test
+-- @version 0.7.8-test
 -- @author Davvo
 -- @link https://forum.cockos.com/showthread.php?t=311021
 -- @about Testing release. Requires ReaImGui 0.10. See EULA.md before use.
 -- @changelog
---   Add Progression Builder with chord and rhythm presets, live replacements, voice leading, and melody harmonization.
---   Add scale-aware Chord Stamp sizes, octave shift, and wheel shortcuts for chord types and inversions.
---   Show the sounding chord before placement and sustain the audition while its stamp is dragged.
---   Simplify Notes to Chords with live MIDI preview, voicing and octave controls, and Melody or Stack overlap handling.
---   Redraw the toolbar icons, including distinct snap states and the MIDI Track List ghost.
---   Improve ghost note visibility and fix MIDI Track List handling when the active item is deleted.
+--   Make drawing, moving, resizing and deleting notes more responsive, including in multi-item views.
+--   Improve edge targeting for short and adjacent notes and keep the final drag position on release.
+--   Speed up velocity handles, channel overlap markers and selection restoration in dense MIDI items.
+--   Reduce processing during playback, ghost-note display and edits with large amounts of controller data.
 -- @provides
 --   src/*.lua
 --   src/ui/*.lua

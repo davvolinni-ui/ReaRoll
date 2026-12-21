@@ -9,7 +9,7 @@ local function track_key(track)
   return guid and guid~='' and guid or tostring(track)
 end
 function Ghost:rebuild(active_take,mode,visibility,revision)
-  self.notes={}; self.take=active_take; self.mode=mode; self.visibility_revision=revision or 0; self.state_count=reaper.GetProjectStateChangeCount(0)
+  self.time_bounds=nil; self.notes={}; self.take=active_take; self.mode=mode; self.visibility_revision=revision or 0; self.state_count=reaper.GetProjectStateChangeCount(0)
   if not active_take then return end
   local active_item=reaper.GetMediaItemTake_Item(active_take); local items,seen={},{}
   -- Item editing remains take-scoped, but every sibling MIDI item on the

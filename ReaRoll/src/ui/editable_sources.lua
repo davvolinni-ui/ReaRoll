@@ -248,7 +248,11 @@ function M.update_draw(app,v,mx,my,mods,hooks)
   M.cancel_draw(app);return true
  end
  child.viewport=child_view(v,child.take)
- if I.IsMouseDown(c,I.MouseButton_Left)then hooks.update(child,child.take,child.viewport,mx,my,mods)end
+ if I.IsMouseDown(c,I.MouseButton_Left) or
+    (I.IsMouseReleased(c,I.MouseButton_Left) and (mx~=draw.last_x or my~=draw.last_y)) then
+   hooks.update(child,child.take,child.viewport,mx,my,mods)
+   draw.last_x,draw.last_y=mx,my
+ end
  app.expression_notice=child.expression_notice
  if I.IsMouseReleased(c,I.MouseButton_Left)then
   hooks.finish(child,child.cache:get(true));app.gesture=nil;app.source_draw=nil
@@ -307,7 +311,7 @@ function M.interact(app,v,hovered,mx,my,mods,projected,edge,hooks)
           local _,notice=Model.mute_begin(app,hit);state.notice=notice
         else
           if not state.selection[hit.key]then state.selection={[hit.key]=true};Model.sync(app)end
-          local ok,notice=Model.begin(app);state.notice=notice;if ok then state.drag={q=v:qn_from_x(mx),pitch=v:pitch_from_y(my),resize=edge,anchor=edge=='right' and hit.e or hit.s,copy=clone and not edge};app.gesture={kind='source_notes'};app.audition:play(hit.pitch,hit.vel,hit.chan)end
+          local ok,notice=Model.begin(app);state.notice=notice;if ok then state.drag={mx=mx,my=my,q=v:qn_from_x(mx),pitch=v:pitch_from_y(my),resize=edge,anchor=edge=='right' and hit.e or hit.s,copy=clone and not edge};app.gesture={kind='source_notes'};app.audition:play(hit.pitch,hit.vel,hit.chan)end
         end
       elseif not hit then
         if s.mode=='paint' or s.mode=='draw' or s.mode=='chord' or s.mode=='smart'and Mouse.value(s,'empty')~='Marquee' or I.IsMouseDoubleClicked(c,I.MouseButton_Left)then
@@ -353,7 +357,13 @@ function M.interact(app,v,hovered,mx,my,mods,projected,edge,hooks)
     end
   end
   if state.drag then
-    local drag=state.drag;local dq=v:qn_from_x(mx)-drag.q;if not unsnap then dq=U.snap_time(s,drag.anchor+dq,drag.anchor)-drag.anchor end
+    local drag=state.drag
+    drag.horizontal=drag.horizontal or not drag.mx or math.abs(mx-drag.mx)>=3
+    drag.vertical=drag.vertical or not drag.my or math.abs(my-drag.my)>=3
+    local dq=v:qn_from_x(mx)-drag.q
+    if not drag.horizontal then dq=0
+    elseif not unsnap then dq=U.snap_time(s,drag.anchor+dq,drag.anchor)-drag.anchor end
+    if drag.my and (drag.resize or not drag.vertical) then my=drag.my end
     local dp=v:pitch_from_y(my)-drag.pitch
     if dq~=(drag.dq or 0) or dp~=(drag.dp or 0)then
       local operation=drag.stretch and 'scale_time'or drag.resize=='left'and 'resize_left'or drag.resize and 'resize'or drag.copy and 'copy'or 'move'

@@ -50,12 +50,7 @@ function App.new(ImGui)
   return self
 end
 function App:reselect_notes(wanted)
-  Selection.clear(self.selection); local used={}
-  for _,w in ipairs(wanted) do
-    local best,bestd
-    for _,n in ipairs(self.cache.notes) do if not used[n] and n.pitch==w.pitch and n.vel==w.vel and (w.chan==nil or n.chan==w.chan) then local d=math.abs(n.s-w.s)+math.abs(n.e-w.e); if not bestd or d<bestd then best,bestd=n,d end end end
-    if best then used[best]=true; Selection.add(self.selection,best.id) end
-  end
+  Selection.restore(self.selection,self.cache.notes,wanted)
 end
 function App:sync_item_bounds(take,preserve_view)
   if not take then return false end
